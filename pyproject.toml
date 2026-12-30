@@ -24,3 +24,6 @@ testpaths = ["tests"]
 addopts = "--import-mode=importlib"
 
 
+
+[tool.setuptools.package-data]
+stel_evo = ["hydrogen_rates.json"]

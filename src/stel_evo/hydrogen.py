@@ -1,0 +1,275 @@
+"""Candidate cold hydrogen network, cgs; see docs/hydrogen-reference.md.
+
+Numerical-domain validation deliberately does not certify physical rate
+coverage; physical weak-rate, omitted-branch and screening gates are open.
+"""
+from dataclasses import dataclass
+from importlib.resources import files
+from collections import Counter
+import json
+import math
+
+import numpy as np
+from scipy.integrate import solve_ivp
+
+from .microphysics import K_B_CGS, M_U_CGS
+
+_DATA = json.loads(files("stel_evo").joinpath("hydrogen_rates.json").read_text(encoding="utf-8"))
+SPECIES = tuple(x["name"] for x in _DATA["isotopes"])
+A = np.array([x["A"] for x in _DATA["isotopes"]], dtype=float)
+Z = np.array([x["Z"] for x in _DATA["isotopes"]], dtype=float)
+MASS_EXCESS = np.array([x["atomic_mass_excess_mev"] for x in _DATA["isotopes"]])
+REACTIONS = tuple(r["id"] for r in _DATA["reactions"])
+Q_MEV = np.array([r["q_mev"] for r in _DATA["reactions"]])
+NU_MEV = np.array([r["neutrino_mev"] for r in _DATA["reactions"]])
+PP = np.array([r["group"] == "pp" for r in _DATA["reactions"]])
+CAPTURE = np.array([r["weak"] == "capture" for r in _DATA["reactions"]])
+MEV_PER_MOL = 1.602176634e-6 * 6.02214076e23
+E_ESU = 4.80320471257e-10
+_R = np.zeros((len(REACTIONS), len(A)), dtype=int)
+_S = np.zeros((len(A), len(REACTIONS)), dtype=int)
+for j, reaction in enumerate(_DATA["reactions"]):
+    for n, num in Counter(reaction["reactants"]).items():
+        _R[j, SPECIES.index(n)] = num
+        _S[SPECIES.index(n), j] -= num
+    for n, num in Counter(reaction["products"]).items():
+        _S[SPECIES.index(n), j] += num
+_DENS_POWER = np.sum(_R, axis=1) - 1 + CAPTURE
+_SYMMETRY = np.array([math.prod(math.factorial(int(n)) for n in x) for x in _R], dtype=float)
+_PAIR_CHARGE = np.array([math.prod(Z[SPECIES.index(n)] for n in r["reactants"])
+                        if len(r["reactants"]) == 2 else 0.0 for r in _DATA["reactions"]])
+_COEFF = tuple(np.array([s["a"] for s in r["sets"]]) for r in _DATA["reactions"])
+for _readonly in (A,Z,MASS_EXCESS,Q_MEV,NU_MEV,PP,CAPTURE,_R,_S,_DENS_POWER,_SYMMETRY,_PAIR_CHARGE,*_COEFF):
+    _readonly.setflags(write=False)
+
+
+class BurningError(RuntimeError):
+    """An unsupported state or failed numerical step; no fallback."""
+
+
+@dataclass(frozen=True)
+class Abundances:
+    """Immutable baryonic mass fractions in documented SPECIES order."""
+    X: tuple[float, ...]
+
+    def __post_init__(self):
+        values = np.asarray(self.X, dtype=float)
+        if (values.shape != A.shape or not np.all(np.isfinite(values)) or np.any(values < 0)
+                or abs(math.fsum(values) - 1.0) > 1e-10):
+            raise ValueError("mass fractions must be finite, nonnegative and sum to one")
+        object.__setattr__(self, "X", tuple(float(x) for x in values))
+
+    @classmethod
+    def from_mass_fractions(cls, values):
+        if set(values) - set(SPECIES):
+            raise ValueError("unknown isotope")
+        return cls(tuple(values.get(n, 0.) for n in SPECIES))
+
+    @property
+    def Y(self):
+        return np.asarray(self.X) / A
+
+    @property
+    def electron_fraction(self):
+        return float(Z @ self.Y)
+
+    @property
+    def mu(self):
+        return 1. / float((Z + 1.) @ self.Y)
+
+
+def _temperature(t):
+    t = float(t)
+    if not math.isfinite(t) or not 5e6 <= t <= 4e7:
+        raise ValueError("candidate rate domain 5e6 <= T <= 4e7 K")
+    return t
+
+
+def _density(rho):
+    rho = float(rho)
+    if not math.isfinite(rho) or not 1. <= rho <= 200.:
+        raise ValueError("candidate rate domain 1 <= rho <= 200 g/cm^3")
+    return rho
+
+
+def coefficients(temperature_k):
+    """Bare Reaclib rates before abundance/symmetry/density factors."""
+    t9 = _temperature(temperature_k) * 1e-9
+    features = np.array([1, 1/t9, t9**(-1/3), t9**(1/3), t9, t9**(5/3), math.log(t9)])
+    return np.array([np.exp(c @ features).sum() for c in _COEFF])
+
+
+def _weak_screen(rho, t, y):
+    # Classical inverse Debye radius squared: 4 pi e^2/(kT)*(n_e+sum Z_i² n_i).
+    inverse_debye = math.sqrt(4*math.pi*E_ESU**2*rho / (M_U_CGS*K_B_CGS*t) *
+                              float((Z + Z*Z) @ y))
+    h = _PAIR_CHARGE * E_ESU**2 * inverse_debye / (K_B_CGS*t)
+    # Require weak pair coupling for active channels only. Trial Newton
+    # iterates may have slightly negative trace abundances.
+    active = np.prod(np.where(_R > 0, y[None, :] ** _R, 1), axis=1) > 0
+    if np.any(h[active] > .2):
+        raise BurningError("weak Debye screening pair exponent exceeds 0.2")
+    return np.exp(h)
+
+
+def _flux(rate, rho, t, y, screen):
+    lam = rate * rho**_DENS_POWER / _SYMMETRY
+    # Reaclib electron capture has an extra rho*Ye (already in density power).
+    lam = np.where(CAPTURE, lam * float(Z @ y), lam)
+    if screen == "weak_debye":
+        lam *= _weak_screen(rho,t,y)
+    return lam * np.prod(y[None,:] ** _R, axis=1)
+
+
+@dataclass(frozen=True)
+class ReactionState:
+    flux: np.ndarray   # mol/g/s, one entry per REACTIONS
+    dydt: np.ndarray   # mol/g/s, one entry per SPECIES
+    gross_erg_g_s: float
+    reaction_neutrino_erg_g_s: float
+    heat_erg_g_s: float
+    pp_heat_erg_g_s: float
+    cno_heat_erg_g_s: float
+    screening: str
+    thermal_neutrino_erg_g_s: float | None = None
+    provenance: str = "candidate-reaclib-20250330-ame2020; thermal neutrinos unsupported"
+
+
+def _screening(screen):
+    if screen not in ("none", "weak_debye"):
+        raise ValueError("choose explicit screening 'none' or 'weak_debye'")
+
+
+def evaluate(density_cgs, temperature_k, abundances, *, screening):
+    if not isinstance(abundances, Abundances):
+        raise TypeError("abundances must be Abundances")
+    _screening(screening)
+    rho, t, y = _density(density_cgs), _temperature(temperature_k), abundances.Y
+    flux = _flux(coefficients(t),rho,t,y,screening)
+    rhs = _S @ flux
+    heat = flux*(Q_MEV-NU_MEV)*MEV_PER_MOL
+    if np.any(~np.isfinite(flux)) or np.any(flux < 0) or np.any(~np.isfinite(rhs)) or np.any(~np.isfinite(heat)):
+        raise BurningError("invalid local rate")
+    pp, cno = float(math.fsum(heat[PP])), float(math.fsum(heat[~PP]))
+    return ReactionState(flux,rhs,float(flux @ Q_MEV*MEV_PER_MOL),
+                         float(flux @ NU_MEV*MEV_PER_MOL),pp+cno,pp,cno,screening)
+
+
+@dataclass(frozen=True)
+class BurnStep:
+    abundances: Abundances
+    duration_s: float
+    reaction_extent: np.ndarray
+    gross_erg_g: float
+    reaction_neutrino_erg_g: float
+    heat_erg_g: float
+    pp_heat_erg_g: float
+    cno_heat_erg_g: float
+    max_baryon_drift: float
+    energy_residual: float
+    accepted_steps: int
+    attempts: int
+
+
+def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
+         rtol=1e-8, atol=1e-22, method="BDF", max_retries=3):
+    """Constant thermodynamic state, stiff time integration; immutable input.
+
+    Rejected solver trajectories never advance the public state. Rate
+    polynomials are evaluated on internal trial values; all accepted states
+    must be finite, nonnegative and satisfy baryon conservation. No clipping or
+    renormalization. Integrated reaction extents record an independent ledger.
+    """
+    if not isinstance(abundances, Abundances):
+        raise TypeError("abundances must be Abundances")
+    _screening(screening)
+    rho, t = _density(density_cgs), _temperature(temperature_k)
+    duration = float(duration_s)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("duration must be positive and finite")
+    if method not in ("BDF","Radau") or not 1e-13 <= rtol <= 1e-3 or not 1e-30 <= atol <= 1e-10:
+        raise ValueError("unsupported integration method or tolerance")
+    if not isinstance(max_retries,int) or isinstance(max_retries,bool) or not 0 <= max_retries <= 5:
+        raise ValueError("max_retries must be integer 0..5")
+    y0=abundances.Y
+    initial=np.r_[y0,np.zeros(len(REACTIONS))]
+    rates=coefficients(t)
+
+    def rhs(_, state):
+        f=_flux(rates,rho,t,state[:len(A)],screening)
+        return np.r_[_S @ f,f]
+
+    for attempt in range(max_retries+1):
+        try:
+            result=solve_ivp(rhs,(0.,duration),initial,method=method,
+                             rtol=max(1e-13,rtol*10**(-attempt)),
+                             atol=max(1e-30,atol*10**(-attempt)),
+                             max_step=duration if not attempt else duration/(2**attempt*8))
+        except (ValueError, FloatingPointError, OverflowError) as exc:
+            raise BurningError("invalid trial integration") from exc
+        y, extent=result.y[:len(A)],result.y[len(A):]
+        drift=float(np.max(np.abs(A @ y - 1.)))
+        if (not result.success or result.t[-1] != duration or not np.all(np.isfinite(result.y))
+                or np.any(y<0) or np.any(extent<0) or drift>1e-10):
+            continue
+        end=y[:,-1]
+        ext=extent[:,-1]
+        gross=float(Q_MEV @ ext * MEV_PER_MOL)
+        nu=float(NU_MEV @ ext * MEV_PER_MOL)
+        pp=float((Q_MEV-NU_MEV)[PP] @ ext[PP] * MEV_PER_MOL)
+        cno=float((Q_MEV-NU_MEV)[~PP] @ ext[~PP] * MEV_PER_MOL)
+        mass_release=float(MASS_EXCESS @ (y0-end)*MEV_PER_MOL)
+        residual=abs(gross-mass_release)/max(abs(gross),1e-12)
+        # For tiny burn, mass balance loses precision subtracting unchanged
+        # major species; report it without silently replacing the gross ledger.
+        if gross>1e9 and residual>1e-5:
+            continue
+        return BurnStep(Abundances(tuple(end*A)),duration,ext,gross,nu,gross-nu,pp,cno,
+                        drift,residual,len(result.t)-1,attempt+1)
+    raise BurningError("no admissible burn step after retries")
+
+
+def mix_shells(mass_edges_g, mass_fractions, convective):
+    """Instantaneous Schwarzschild mixing of contiguous flagged mass shells."""
+    edges=np.asarray(mass_edges_g,dtype=float)
+    x=np.asarray(mass_fractions,dtype=float)
+    mask=np.asarray(convective)
+    if (edges.ndim!=1 or len(edges)<2 or not np.all(np.isfinite(edges)) or edges[0]!=0
+        or np.any(np.diff(edges)<=0) or x.shape!=(len(edges)-1,len(A))
+        or mask.shape!=(len(x),) or mask.dtype!=np.bool_):
+        raise ValueError("invalid Lagrangian shell grid or convective mask")
+    for row in x:
+        Abundances(tuple(row))
+    out=x.copy()
+    dm=np.diff(edges)
+    i=0
+    while i<len(x):
+        if not mask[i]:
+            i+=1
+            continue
+        j=i+1
+        while j<len(x) and mask[j]:
+            j+=1
+        out[i:j] = np.average(x[i:j],axis=0,weights=dm[i:j])
+        i=j
+    return out
+
+
+def remap_shells(old_edges_g, mass_fractions, new_edges_g):
+    """Conservative piecewise-constant mass-coordinate remapping."""
+    old=np.asarray(old_edges_g,dtype=float)
+    new=np.asarray(new_edges_g,dtype=float)
+    x=np.asarray(mass_fractions,dtype=float)
+    if (old.ndim!=1 or new.ndim!=1 or len(old)<2 or len(new)<2
+        or not np.all(np.isfinite(old)) or not np.all(np.isfinite(new))
+        or old[0]!=0 or new[0]!=0 or old[-1]!=new[-1]
+        or np.any(np.diff(old)<=0) or np.any(np.diff(new)<=0)
+        or x.shape!=(len(old)-1,len(A))):
+        raise ValueError("invalid or incompatible mass grids")
+    for row in x:
+        Abundances(tuple(row))
+    out=np.empty((len(new)-1,len(A)))
+    for i,(lo,hi) in enumerate(zip(new[:-1],new[1:])):
+        overlap=np.maximum(0,np.minimum(old[1:],hi)-np.maximum(old[:-1],lo))
+        out[i]=overlap @ x / (hi-lo)
+    return out
