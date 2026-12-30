@@ -1,0 +1,262 @@
+"""Fixed-composition, prescribed-heating, spherical stellar structure.
+
+Solve the four coupled Newtonian equations in radius, matching at a specified
+finite outer radius. This is a truncated hydrostatic model, not a free-surface
+or fixed-mass evolutionary solver. All public inputs/outputs use cgs units.
+"""
+from dataclasses import dataclass
+import math
+from typing import Callable
+
+import numpy as np
+from scipy.integrate import solve_bvp
+
+from .microphysics import (A_RAD_CGS, C_CGS, G_CGS, SIGMA_SB_CGS,
+                           Composition, IdealGas, LocalState, positive, nonnegative)
+from .transport import radiative_gradient, efficient_transport
+
+
+class StructureError(RuntimeError):
+    """The prescribed structure problem did not produce a valid solution."""
+
+
+def grey_temperature(effective_temperature_k, tau):
+    """Eddington grey relation; tau is inward Rosseland optical depth."""
+    t = positive(effective_temperature_k, "effective temperature")
+    tau = nonnegative(tau, "optical depth")
+    return positive(t * (0.75 * (tau + 2 / 3)) ** 0.25, "matching temperature")
+
+
+@dataclass(frozen=True)
+class FixedTemperatureBoundary:
+    radius_cm: float
+    pressure_cgs: float
+    temperature_k: float
+
+    def __post_init__(self):
+        for name in ("radius_cm", "pressure_cgs", "temperature_k"):
+            object.__setattr__(self, name, positive(getattr(self, name), name))
+
+
+@dataclass(frozen=True)
+class GreyBoundary:
+    """Prescribed match radius, pressure and optical depth.
+
+    T_match is fixed self-consistently by L/(4 pi R^2) under the Eddington grey
+    plane-parallel approximation. The input pressure is NOT an atmosphere
+    solution. R is the reference radius for the bolometric flux.
+    """
+    radius_cm: float
+    pressure_cgs: float
+    tau: float
+
+    def __post_init__(self):
+        for name in ("radius_cm", "pressure_cgs"):
+            object.__setattr__(self, name, positive(getattr(self, name), name))
+        object.__setattr__(self, "tau", nonnegative(self.tau, "tau"))
+
+
+@dataclass(frozen=True)
+class Scales:
+    """Numerical normalization and central starting guesses, NOT fixed inputs."""
+    density_cgs: float
+    temperature_k: float
+    heating_cgs: float
+
+    def __post_init__(self):
+        for name in ("density_cgs", "temperature_k", "heating_cgs"):
+            object.__setattr__(self, name, positive(getattr(self, name), name))
+
+
+@dataclass(frozen=True)
+class MatchingState:
+    radius_cm: float
+    mass_g: float
+    pressure_cgs: float
+    temperature_k: float
+    effective_temperature_k: float
+    gravity_cgs: float
+    luminosity_erg_s: float
+    composition: Composition
+    tau: float | None
+
+
+@dataclass(frozen=True)
+class StructureProfile:
+    radius_cm: np.ndarray
+    mass_g: np.ndarray
+    pressure_cgs: np.ndarray
+    temperature_k: np.ndarray
+    luminosity_erg_s: np.ndarray
+    density_cgs: np.ndarray
+    opacity_cgs: np.ndarray
+    heating_cgs: np.ndarray
+    nabla_rad: np.ndarray
+    nabla: np.ndarray
+    convective: np.ndarray
+    radiative_fraction: np.ndarray
+    composition: Composition
+    matching: MatchingState
+    solver_nodes: int
+    max_rms_residual: float
+    boundary_residual: float
+    center_fraction: float
+
+
+def solve_structure(
+    boundary: FixedTemperatureBoundary | GreyBoundary,
+    scales: Scales,
+    composition: Composition,
+    opacity: Callable[[LocalState], float],
+    heating: Callable[[LocalState], float],
+    *, points: int = 501, mesh_points: int = 64, tolerance: float = 1e-7,
+    center_fraction: float = 1e-3, max_nodes: int = 10000,
+) -> StructureProfile:
+    """Solve a regular-center BVP with a prescribed finite-radius boundary.
+
+    Unknown central pressure and temperature are selected by collocation.
+    The EOS is gas-pressure only. Opacity and net deposition (nonnegative
+    erg/g/s) receive local radius, enclosed mass, pressure, T and density.
+    Composition is homogeneous and fixed. No nuclear burning or age evolution.
+    A regular expansion is enforced at a finite central cutoff; refine it
+    separately from collocation tolerance. Failing solves raise StructureError.
+    """
+    if not isinstance(boundary, (FixedTemperatureBoundary, GreyBoundary)):
+        raise TypeError("unsupported boundary")
+    for n, lo, name in ((points, 3, "points"), (mesh_points, 8, "mesh_points"),
+                        (max_nodes, mesh_points, "max_nodes")):
+        if not isinstance(n, int) or isinstance(n, bool) or n < lo:
+            raise ValueError(f"{name} must be an integer >= {lo}")
+    tolerance = positive(tolerance, "tolerance")
+    x0 = positive(center_fraction, "center fraction")
+    if not 1e-7 <= x0 <= 0.01 or not 1e-10 <= tolerance <= .01:
+        raise ValueError("center fraction must be in [1e-7, .01], tolerance in [1e-10, .01]")
+
+    eos = IdealGas(composition)
+    R = boundary.radius_cm
+    rho0, T0, eps0 = scales.density_cgs, scales.temperature_k, scales.heating_cgs
+    P0 = eos.pressure(rho0, T0)
+    M0 = positive(4 * math.pi * rho0 * R**3, "mass scale")
+    L0 = positive(M0 * eps0, "luminosity scale")
+    # For x=r/R, q=m/(M0*x^3), h=L/(L0*x^3).
+    # Logs ensure q,P,T stay positive during Newton iterations. The signed h
+    # coordinate admits zero heating and trial Newton iterates; negative final
+    # luminosity is not accepted. No clipping of states/gradients is performed.
+    grav = positive(G_CGS * M0 * rho0 / (R * P0), "gravity scale")
+    rad = positive(3 * rho0 * L0 / (16 * math.pi * A_RAD_CGS * C_CGS *
+                                    R * T0**4), "diffusion scale")
+    grey = isinstance(boundary, GreyBoundary)
+    bp = math.log(boundary.pressure_cgs / P0)
+    if grey:
+        grey_factor = positive(0.75 * (boundary.tau + 2 / 3) * L0 /
+                               (4 * math.pi * R**2 * SIGMA_SB_CGS * T0**4),
+                               "grey boundary scale")
+        bt = 0.25 * math.log(grey_factor / 3)
+    else:
+        bt = math.log(boundary.temperature_k / T0)
+
+    def local(x, q, p, t):
+        p_cgs, t_k = float(p * P0), float(t * T0)
+        return LocalState(float(x * R), float(q * x**3 * M0), p_cgs, t_k,
+                          eos.density(p_cgs, t_k), composition)
+
+    def fun(x, y):
+        q, h, p, t = np.exp(y[0]), y[1], np.exp(y[2]), np.exp(y[3])
+        states = [local(xi, qi, pi, ti) for xi, qi, pi, ti in zip(x, q, p, t)]
+        rho = np.array([s.density_cgs / rho0 for s in states])
+        eps = np.array([nonnegative(heating(s), "heating") / eps0 for s in states])
+        kap = np.array([positive(opacity(s), "opacity") for s in states])
+        dlp = -grav * x * q * rho / p
+        dlt_rad = -rad * x * kap * rho * h / t**4
+        # max of the negative log-temperature derivatives is equivalent to
+        # min(nabla_rad,nabla_ad) for a positive enclosed mass.
+        return np.vstack(((rho / q - 3) / x,
+                          (rho * eps - 3 * h) / x,
+                          dlp, np.maximum(dlt_rad, eos.nabla_ad * dlp)))
+
+    def bc(ya, yb):
+        qa, pa, ta = math.exp(ya[0]), math.exp(ya[2]), math.exp(ya[3])
+        s = local(x0, qa, pa, ta)
+        density = s.density_cgs / rho0
+        epsilon = nonnegative(heating(s), "heating") / eps0
+        # Leading regular-center relations (errors O(x0^2)).
+        temp_residual = (math.exp(4 * yb[3]) - grey_factor * yb[1]
+                         if grey else yb[3] - bt)
+        return np.array([math.log(3 * qa / density),
+                         ya[1] - density * epsilon / 3,
+                         yb[2] - bp, temp_residual])
+
+    mesh = np.unique(np.r_[np.geomspace(x0, .05, mesh_points // 2),
+                           np.linspace(.05, 1., mesh_points - mesh_points // 2 + 1)])
+    p_guess, t_guess = bp * mesh**2, bt * mesh**2
+    rho_guess = np.exp(p_guess - t_guess)
+    # Central scaled density and heating supply a regular starting guess.
+    q_guess = rho_guess / 3
+    h_guess = np.array([rho * nonnegative(heating(local(xi, qi, math.exp(lp),
+                                                        math.exp(lt))), "heating")
+                        / (3 * eps0)
+                        for xi, qi, rho, lp, lt in zip(mesh, q_guess, rho_guess,
+                                                       p_guess, t_guess)])
+    y_guess = np.vstack((np.log(q_guess), h_guess, p_guess, t_guess))
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            result = solve_bvp(fun, bc, mesh, y_guess, tol=tolerance,
+                               max_nodes=max_nodes, bc_tol=tolerance)
+        if not result.success:
+            raise StructureError(f"structure BVP failed: {result.message}")
+        rms = float(np.max(result.rms_residuals))
+        bcr = float(np.max(np.abs(bc(result.y[:, 0], result.y[:, -1]))))
+        if not (math.isfinite(rms) and math.isfinite(bcr) and
+                rms <= tolerance and bcr <= tolerance):
+            raise StructureError("structure solver did not meet residual tolerances")
+        x = np.r_[0., np.linspace(x0, 1., points - 1)]
+        values = result.sol(x[1:])
+        slope = fun(x[1:2], values[:, :1])[:, 0]
+        # Extrapolate the smooth pressure and temperature to the true center
+        # using their even-in-r leading expansion. m=L=0 exactly at r=0.
+        c_logp = values[2, 0] - 0.5 * x0 * slope[2]
+        c_logt = values[3, 0] - 0.5 * x0 * slope[3]
+        q = np.exp(values[0])
+        mass = np.r_[0., M0 * x[1:]**3 * q]
+        lum = np.r_[0., L0 * x[1:]**3 * values[1]]
+        pressure = P0 * np.exp(np.r_[c_logp, values[2]])
+        temp = T0 * np.exp(np.r_[c_logt, values[3]])
+        radius = R * x
+        if not all(np.all(np.isfinite(a)) for a in (mass, lum, pressure, temp)):
+            raise StructureError("nonfinite output")
+        if (np.any(mass[1:] <= 0) or np.any(lum < 0) or
+                np.any(np.diff(mass) <= 0) or np.any(pressure <= 0) or
+                np.any(temp <= 0)):
+            raise StructureError("nonphysical final state")
+        # Net deposition is nonnegative; any significant decrease in L is
+        # a numerical failure, including at the matching boundary.
+        if np.any(np.diff(lum) < -tolerance * max(1., float(lum[-1]))):
+            raise StructureError("luminosity decreases with positive heating")
+        states = [LocalState(float(r), float(m), float(p), float(t),
+                            eos.density(p, t), composition)
+                  for r, m, p, t in zip(radius, mass, pressure, temp)]
+        density = np.array([s.density_cgs for s in states])
+        kappa = np.array([positive(opacity(s), "opacity") for s in states])
+        epsilon = np.array([nonnegative(heating(s), "heating") for s in states])
+        lm = np.r_[epsilon[0], lum[1:] / mass[1:]]
+        n_rad = np.array([radiative_gradient(p, t, l, k)
+                          for p, t, l, k in zip(pressure, temp, lm, kappa)])
+        transport = [efficient_transport(n, eos.nabla_ad) for n in n_rad]
+        if grey and lum[-1] <= 0:
+            raise StructureError("grey boundary requires positive emergent luminosity")
+        teff = (lum[-1] / (4 * math.pi * R**2 * SIGMA_SB_CGS))**0.25
+        if grey and abs(temp[-1] / grey_temperature(teff, boundary.tau) - 1) > tolerance:
+            raise StructureError("grey match does not meet relative temperature tolerance")
+        matching = MatchingState(R, float(mass[-1]), float(pressure[-1]),
+                                 float(temp[-1]), float(teff),
+                                 float(G_CGS * mass[-1] / R**2),
+                                 float(lum[-1]), composition,
+                                 boundary.tau if grey else None)
+        return StructureProfile(radius, mass, pressure, temp, lum, density, kappa,
+                                epsilon, n_rad, np.array([s.nabla for s in transport]),
+                                np.array([s.convective for s in transport]),
+                                np.array([s.radiative_fraction for s in transport]),
+                                composition, matching, len(result.x), rms, bcr, x0)
+    except (ValueError, OverflowError, FloatingPointError, ZeroDivisionError) as exc:
+        raise StructureError(f"invalid structure solve: {exc}") from exc
+
