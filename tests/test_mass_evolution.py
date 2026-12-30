@@ -59,6 +59,7 @@ def test_evolving_hot_model_and_checkpoint():
     restored=restore_checkpoint(data,"hot-control-v1")
     legacy=json.loads(data)
     legacy["schema"]=1
+    del legacy["state"]["be7_capture_sha256"]
     del legacy["state"]["profile"]["eos"]
     old=restore_checkpoint(json.dumps(legacy),"hot-control-v1")
     assert old.profile.eos=="ideal_gas"

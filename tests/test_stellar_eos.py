@@ -116,7 +116,7 @@ def test_radiation_in_first_law_and_checkpoint():
                      initial_profile=initial,tolerance=1e-5,points=401,eos="gas_radiation")
     chk=make_checkpoint(state,"rad-hot-control-v1")
     data=json.loads(chk)
-    assert data["schema"]==2
+    assert data["schema"]==3
     del data["state"]["profile"]["eos"]
     with pytest.raises(ValueError,match="EOS absent"):
         restore_checkpoint(json.dumps(data),"rad-hot-control-v1")

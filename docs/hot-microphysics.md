@@ -16,8 +16,7 @@ same EOS. Radiation energy is not added to the baryonic mass in the Newtonian
 hydrostatic equation. A near-singular density inversion beta<1e-8
 fails explicitly; no density floor. The mass-coordinate BVP, Schwarzschild
 criterion and shell mixing, step gravothermal source, global first-law
-ledger and checkpoint all use the selected EOS. Checkpoint schema 2
-requires the EOS name; old schema 1 checkpoints are gas-only.
+ledger and checkpoint all use the selected EOS. Checkpoint schema 2 introduced the EOS name, retained in schema 3 along with the optional Be7 source; old schema 1 checkpoints are gas-only.
 
 Independent tests solve entropy conservation at perturbed densities using
 s_gas=R*(3*log(T)/2-log(rho)) and s_r=4*a*T^3/(3*rho), and compare the

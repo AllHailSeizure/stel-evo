@@ -6,12 +6,13 @@ are not a verified full-star main-sequence model. Unsupported layers halt.
 from dataclasses import dataclass, fields
 import math
 import json
+import re
 
 import numpy as np
 from scipy.integrate import simpson
 from scipy.interpolate import PchipInterpolator
 
-from .hydrogen import Abundances, A, SPECIES, BurningError, burn, evaluate, mix_shells, _DATA
+from .hydrogen import Abundances, A, SPECIES, BurningError, burn, evaluate, mix_shells, _DATA, _capture_source
 from .mass_structure import MassBoundary, MassProfile, MassState, solve_mass_structure
 from .microphysics import G_CGS, positive
 from .stellar_eos import specific_internal_energy
@@ -42,6 +43,7 @@ class EvolutionState:
     shell_pp_heat_erg_g_s: np.ndarray | None = None
     shell_cno_heat_erg_g_s: np.ndarray | None = None
     shell_neutrino_erg_g_s: np.ndarray | None = None
+    be7_capture_sha256: str | None = None
 
     def __post_init__(self):
         e=np.array(self.mass_edges_g,dtype=float,copy=True)
@@ -52,6 +54,10 @@ class EvolutionState:
             or self.profile.mass_total_g != e[-1] or not math.isfinite(self.age_s)
             or self.age_s<0):
             raise ValueError("invalid state; uniform baryonic mass shells required")
+        if self.be7_capture_sha256 is not None and (
+                not isinstance(self.be7_capture_sha256,str)
+                or re.fullmatch(r"[0-9a-f]{64}",self.be7_capture_sha256) is None):
+            raise ValueError("invalid Be7 capture source digest")
         if self.screening not in ("none","weak_debye"):
             raise ValueError("invalid checkpoint screening")
         for r in x:
@@ -105,24 +111,25 @@ def _check_domain(p):
 
 
 def initialize(boundary,scales,abundances,opacity,*,shells=16,screening,
-               initial_profile=None,tolerance=1e-7,points=1001,eos="ideal_gas"):
+               initial_profile=None,tolerance=1e-7,points=1001,eos="ideal_gas",be7_capture=None):
     """Find an equilibrated constant-composition burning state, if supported."""
     if not isinstance(abundances,Abundances) or not isinstance(shells,int) or isinstance(shells,bool) or shells<2:
         raise ValueError("initial isotope mix and >=2 shells required")
+    capture_sha=_capture_source(be7_capture)
     edges=np.linspace(0,boundary.mass_g,shells+1)
     edges[-1]=boundary.mass_g
     x=np.tile(abundances.X,(shells,1))
     p=solve_mass_structure(boundary,scales,abundances,opacity,
                            lambda s:evaluate(s.density_cgs,s.temperature_k,s.composition,
-                                             screening=screening).heat_erg_g_s,
+                                             screening=screening,be7_capture=be7_capture).heat_erg_g_s,
                            initial=initial_profile,tolerance=tolerance,points=points,eos=eos)
     _check_domain(p)
-    local=[evaluate(float(d),float(t),abundances,screening=screening)
+    local=[evaluate(float(d),float(t),abundances,screening=screening,be7_capture=be7_capture)
            for d,t in zip(_sample(p,_centers(edges),"density_cgs"),_sample(p,_centers(edges),"temperature_k"))]
     return EvolutionState(0.,edges,x,p,screening,None,0,
                           np.array([v.pp_heat_erg_g_s for v in local]),
                           np.array([v.cno_heat_erg_g_s for v in local]),
-                          np.array([v.reaction_neutrino_erg_g_s for v in local]))
+                          np.array([v.reaction_neutrino_erg_g_s for v in local]),capture_sha)
 
 
 def _integral_on_mass(x, values, M):
@@ -157,7 +164,7 @@ def _global_ledger(old,new,dt,gross,nu):
 
 def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
             duration_s,*,screening,tolerance=1e-7,points=1001,
-            max_iterations=12,iteration_tolerance=1e-6):
+            max_iterations=12,iteration_tolerance=1e-6,be7_capture=None):
     """Iterate a time-centered burn and coupled structure, reject on failure.
 
     Abundance and structure step limits are explicit. This API accepts one
@@ -167,6 +174,8 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
     dt=positive(duration_s,"duration")
     if not isinstance(state,EvolutionState) or state.profile.mass_total_g!=boundary.mass_g:
         raise ValueError("state and boundary mass mismatch")
+    if _capture_source(be7_capture)!=state.be7_capture_sha256:
+        raise ValueError("Be7 capture source cannot change or be omitted across an evolution step")
     if screening!=state.screening:
         raise ValueError("screening cannot change across an evolution step")
     if state.profile.tau!=boundary.tau or (boundary.temperature_k is not None and
@@ -200,7 +209,7 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
         d=.5*(old_density+_sample(trial,m,"density_cgs"))
         conv=_sample(trial,m,"nabla_rad")>_sample(trial,m,"nabla_ad")
         source_x=mix_shells(edges,state.shell_mass_fractions,conv)
-        steps=[burn(float(di),float(ti),Abundances(tuple(x)),dt,screening=screening)
+        steps=[burn(float(di),float(ti),Abundances(tuple(x)),dt,screening=screening,be7_capture=be7_capture)
                for di,ti,x in zip(d,t,source_x)]
         new_x=mix_shells(edges,np.array([s.abundances.X for s in steps]),conv)
         q=np.array([s.heat_erg_g/dt for s in steps])
@@ -238,7 +247,7 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
             return EvolutionState(state.age_s+dt,edges,new_x,updated,screening,ledger,it,
                                   np.array([s.pp_heat_erg_g/dt for s in steps]),
                                   np.array([s.cno_heat_erg_g/dt for s in steps]),
-                                  np.array([s.reaction_neutrino_erg_g/dt for s in steps]))
+                                  np.array([s.reaction_neutrino_erg_g/dt for s in steps]),state.be7_capture_sha256)
         trial=updated; trial_x=new_x
     raise BurningError("coupled burn/structure did not converge; retry smaller dt")
 
@@ -256,24 +265,29 @@ def make_checkpoint(state: EvolutionState, configuration_id: str):
     data=record(state)
     data["profile"]=record(state.profile)
     data["energy"]=record(state.energy) if state.energy is not None else None
-    return json.dumps({"schema":2,"configuration_id":configuration_id,
+    return json.dumps({"schema":3,"configuration_id":configuration_id,
                        "rate_sha256":_DATA["rate_sha256"],"state":data},allow_nan=False)
 
 
 def restore_checkpoint(text,configuration_id):
     data=json.loads(text)
-    if (data.get("schema") not in (1,2) or data.get("configuration_id")!=configuration_id
+    if (data.get("schema") not in (1,2,3) or data.get("configuration_id")!=configuration_id
         or not isinstance(configuration_id,str) or not configuration_id.strip()
         or data.get("rate_sha256")!=_DATA["rate_sha256"]):
         raise ValueError("incompatible evolution checkpoint")
     s=data["state"]
+    if data["schema"] in (1,2):
+        if "be7_capture_sha256" in s:
+            raise ValueError("unexpected Be7 source in legacy checkpoint")
+    elif "be7_capture_sha256" not in s:
+        raise ValueError("Be7 source absent from v3 checkpoint")
     # The old v1 checkpoint was gas-only and did not encode the EOS.
     # v2 explicitly binds the thermodynamic model; do not silently default.
     if data["schema"]==1:
         if "eos" in s["profile"]:
             raise ValueError("unexpected EOS in legacy checkpoint")
     elif "eos" not in s["profile"]:
-        raise ValueError("EOS absent from v2 checkpoint")
+        raise ValueError("EOS absent from v2/v3 checkpoint")
     s["profile"]=MassProfile(**s["profile"])
     if s["energy"] is not None:
         s["energy"]=EnergyLedger(**s["energy"])
