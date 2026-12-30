@@ -18,8 +18,7 @@ a grey Rosseland depth; the matching temperature is not the effective
 temperature. The gas-only fully ionized EOS uses the actual isotope ion+
 electron count when given Abundances. Signed net heat is supported, but
 negative enclosed luminosity is outside this reference solver's supported
-transport regime. No radiation-pressure or degeneracy EOS/atmosphere
-extension is claimed.
+transport regime. No degeneracy EOS/atmosphere extension is claimed. The original gas-only default is unchanged; the explicit optional LTE gas+radiation reference is detailed in [hot microphysics](hot-microphysics.md).
 
 The experimental `stel_evo.evolution` driver advances uniform Lagrangian
 mass shells. It iterates isotope-resolved stiff burning, instantaneous
@@ -29,7 +28,7 @@ mass-weighted integral for uniform mass cells (constant extension at the
 endpoints); it is not a higher-order conservative local reconstruction.
 At each step the net luminosity source is the time-averaged deposited
 reaction heat minus the thermal and compression energy terms. Specifically,
-u=1.5 P/rho (no rest mass), v=1/rho and
+u=1.5 P/rho for the gas-only default (no rest mass); with gas+radiation, use u=(1.5 P_g+3 P_r)/rho. v=1/rho and
 
   epsilon_net = epsilon_heat - (u_new-u_old + (P_new+P_old)/2*(v_new-v_old))/dt.
 
@@ -43,7 +42,7 @@ cumulative step residual above 1% and reject changes above 0.01 absolute
 isotope mass fraction, 2% structure, or non-quasi-static duration; the
 adaptive driver can retry a smaller step from the identical accepted state.
 The event is central reconstructed H mass fraction <=1e-4, not a fixed age.
-Checkpoints are JSON, bound to a caller-supplied frozen configuration ID and
+Checkpoints are JSON (schema 2 records the EOS; legacy schema 1 is gas-only), bound to a caller-supplied frozen configuration ID and
 rate-source hash; callables are not deserialized, so the caller must supply
 the same boundary/scales/opacity law and screening to resume. Outputs
 distinguish failed attempts from accepted steps and preserve shell heat
