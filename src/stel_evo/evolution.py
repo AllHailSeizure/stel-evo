@@ -9,6 +9,7 @@ import json
 
 import numpy as np
 from scipy.integrate import simpson
+from scipy.interpolate import PchipInterpolator
 
 from .hydrogen import Abundances, A, SPECIES, BurningError, burn, evaluate, mix_shells, _DATA
 from .mass_structure import MassBoundary, MassProfile, MassState, solve_mass_structure
@@ -84,9 +85,12 @@ def _composition(edges,x):
     return comp
 
 
-def _sample(profile,m,name):
+def _profile_interpolator(profile,name):
     a=(profile.mass_g/profile.mass_total_g)**(1/3)
-    return np.interp((np.asarray(m)/profile.mass_total_g)**(1/3),a,getattr(profile,name))
+    return PchipInterpolator(a,getattr(profile,name),extrapolate=False)
+
+def _sample(profile,m,name):
+    return _profile_interpolator(profile,name)((np.asarray(m)/profile.mass_total_g)**(1/3))
 
 
 def _check_domain(p):
@@ -176,6 +180,8 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
     edges=state.mass_edges_g; m=_centers(edges); dm=np.diff(edges)
     old_temperature=_sample(old,m,"temperature_k")
     old_density=_sample(old,m,"density_cgs")
+    old_p_interp=_profile_interpolator(old,"pressure_cgs")
+    old_rho_interp=_profile_interpolator(old,"density_cgs")
     # Require hydrostatic evolution slow compared to global dynamical time.
     dyn=math.sqrt(old.radius_surface_cm**3/(G_CGS*boundary.mass_g))
     if dt<100*dyn:
@@ -196,8 +202,9 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
             raise BurningError("composition change >0.01 per step; retry smaller dt")
         comp=_composition(edges,new_x)
         def net(s):
-            P0=float(_sample(old,s.mass_g,"pressure_cgs"))
-            d0=float(_sample(old,s.mass_g,"density_cgs"))
+            x=(s.mass_g/old.mass_total_g)**(1/3)
+            P0=float(old_p_interp(x))
+            d0=float(old_rho_interp(x))
             u0=1.5*P0/d0
             u=s.specific_internal_energy
             work=.5*(s.pressure_cgs+P0)*(1/s.density_cgs-1/d0)
@@ -316,4 +323,3 @@ def evolve(initial,boundary,scales,opacity,*,duration_s,initial_step_s,min_step_
     reason=("core_h_depleted" if last.central_hydrogen<=1e-4 else
             "end_time" if last.age_s>=end else "max_steps")
     return EvolutionTrack(tuple(history),reason,rejected,None)
-

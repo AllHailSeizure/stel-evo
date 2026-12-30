@@ -49,6 +49,8 @@ the same boundary/scales/opacity law and screening to resume. Outputs
 distinguish failed attempts from accepted steps and preserve shell heat
 and isotope diagnostics.
 
+Smooth old hydrostatic profiles are interpolated by shape-preserving cubic interpolation in x; avoid piecewise-linear interpolation truncation amplified by 1/dt in the gravothermal source. Both the old linear control and the refined interpolation results are recorded on #16.
+
 The exact n=5 static mass BVP is cross-checked against M2 and a manufactured
 n=1.5 hot truncated star is used for numerical evolution controls. The latter
 has the deliberately large constant opacity 1e4 cm^2/g to enforce efficient
