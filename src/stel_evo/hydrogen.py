@@ -36,8 +36,20 @@ for j, reaction in enumerate(_DATA["reactions"]):
         _S[SPECIES.index(n), j] += num
 _DENS_POWER = np.sum(_R, axis=1) - 1 + CAPTURE
 _SYMMETRY = np.array([math.prod(math.factorial(int(n)) for n in x) for x in _R], dtype=float)
-_PAIR_CHARGE = np.array([math.prod(Z[SPECIES.index(n)] for n in r["reactants"])
-                        if len(r["reactants"]) == 2 else 0.0 for r in _DATA["reactions"]])
+def _charge_pair_sum(reaction):
+    # Classical Debye chemical-potential difference for charged reactants.
+    # pep includes the captured electron: (+1,+1,-1) has pair sum -1.
+    # The source Be7 capture fit already represents a plasma rate per electron
+    # density; no extra unverified correction is applied to that channel.
+    if reaction["id"] == "be7ec":
+        return 0.
+    charges=[Z[SPECIES.index(n)] for n in reaction["reactants"]]
+    if reaction["weak"]=="capture":
+        charges.append(-1.)
+    return sum(a*b for i,a in enumerate(charges) for b in charges[i+1:])
+
+
+_PAIR_CHARGE = np.array([_charge_pair_sum(r) for r in _DATA["reactions"]],dtype=float)
 _COEFF = tuple(np.array([s["a"] for s in r["sets"]]) for r in _DATA["reactions"])
 for _readonly in (A,Z,MASS_EXCESS,Q_MEV,NU_MEV,PP,CAPTURE,_R,_S,_DENS_POWER,_SYMMETRY,_PAIR_CHARGE,*_COEFF):
     _readonly.setflags(write=False)
@@ -109,8 +121,8 @@ def _weak_screen(rho, t, y, reachable=None):
     active = np.prod(np.where(_R > 0, y[None, :] ** _R, 1), axis=1) > 0
     if reachable is not None:
         active &= reachable
-    if np.any(h[active] > .2):
-        raise BurningError("weak Debye screening pair exponent exceeds 0.2")
+    if np.any(np.abs(h[active]) > .2):
+        raise BurningError("weak Debye screening pair exponent magnitude exceeds 0.2")
     return np.exp(h)
 
 
