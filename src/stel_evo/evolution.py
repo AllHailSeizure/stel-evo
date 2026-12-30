@@ -1,0 +1,319 @@
+"""Experimental quasi-static hydrogen evolution of a finite hot mass model.
+
+The underlying candidate gas-only EOS, rate, screening and boundary assumptions
+are not a verified full-star main-sequence model. Unsupported layers halt.
+"""
+from dataclasses import dataclass, fields
+import math
+import json
+
+import numpy as np
+from scipy.integrate import simpson
+
+from .hydrogen import Abundances, A, SPECIES, BurningError, burn, evaluate, mix_shells, _DATA
+from .mass_structure import MassBoundary, MassProfile, MassState, solve_mass_structure
+from .microphysics import G_CGS, positive
+from .structure import Scales, StructureError
+
+
+@dataclass(frozen=True)
+class EnergyLedger:
+    nuclear_erg: float
+    neutrino_erg: float
+    emitted_erg: float
+    thermal_change_erg: float
+    gravity_change_erg: float
+    boundary_work_erg: float
+    unexplained_erg: float
+    relative_residual: float
+
+
+@dataclass(frozen=True)
+class EvolutionState:
+    age_s: float
+    mass_edges_g: np.ndarray
+    shell_mass_fractions: np.ndarray
+    profile: MassProfile
+    screening: str
+    energy: EnergyLedger | None = None
+    iterations: int = 0
+    shell_pp_heat_erg_g_s: np.ndarray | None = None
+    shell_cno_heat_erg_g_s: np.ndarray | None = None
+    shell_neutrino_erg_g_s: np.ndarray | None = None
+
+    def __post_init__(self):
+        e=np.array(self.mass_edges_g,dtype=float,copy=True)
+        x=np.array(self.shell_mass_fractions,dtype=float,copy=True)
+        if (e.ndim!=1 or len(e)<3 or x.shape!=(len(e)-1,len(A)) or e[0]!=0
+            or not np.all(np.isfinite(e)) or np.any(np.diff(e)<=0)
+            or not np.allclose(np.diff(e),e[-1]/len(x),rtol=1e-12,atol=0)
+            or self.profile.mass_total_g != e[-1] or not math.isfinite(self.age_s)
+            or self.age_s<0):
+            raise ValueError("invalid state; uniform baryonic mass shells required")
+        if self.screening not in ("none","weak_debye"):
+            raise ValueError("invalid checkpoint screening")
+        for r in x:
+            Abundances(tuple(r))
+        for n in ("shell_pp_heat_erg_g_s","shell_cno_heat_erg_g_s","shell_neutrino_erg_g_s"):
+            if getattr(self,n) is not None:
+                ar=np.array(getattr(self,n),dtype=float,copy=True)
+                if ar.shape!=(len(x),) or not np.all(np.isfinite(ar)):
+                    raise ValueError("invalid shell energy diagnostics")
+                ar.setflags(write=False)
+                object.__setattr__(self,n,ar)
+        e.setflags(write=False); x.setflags(write=False)
+        object.__setattr__(self,"mass_edges_g",e)
+        object.__setattr__(self,"shell_mass_fractions",x)
+
+    @property
+    def central_hydrogen(self):
+        # Constant extrapolation of first shell center to the true center.
+        return float(self.shell_mass_fractions[0,SPECIES.index("p")])
+
+
+def _centers(edges):
+    return (edges[1:]+edges[:-1])/2
+
+
+def _composition(edges,x):
+    m=_centers(edges)
+    # Uniform mass shells: linear interpolation between uniform centers with
+    # constant endpoint extension has exact global inventory integral.
+    def comp(mass):
+        return Abundances(tuple(np.interp(mass,m,col) for col in x.T))
+    return comp
+
+
+def _sample(profile,m,name):
+    a=(profile.mass_g/profile.mass_total_g)**(1/3)
+    return np.interp((np.asarray(m)/profile.mass_total_g)**(1/3),a,getattr(profile,name))
+
+
+def _check_domain(p):
+    if (np.any(p.temperature_k<5e6) or np.any(p.temperature_k>4e7)
+        or np.any(p.density_cgs<1.) or np.any(p.density_cgs>200.)):
+        raise BurningError("profile outside candidate burning domain; cooler layers not validated")
+    # Candidate fully ionized ideal gas has no radiation or degeneracy
+    # pressure. A quantitative validity bound belongs to the open physics gate.
+    if p.surface_luminosity<=0:
+        raise BurningError("positive surface luminosity required")
+
+
+def initialize(boundary,scales,abundances,opacity,*,shells=16,screening,
+               initial_profile=None,tolerance=1e-7,points=1001):
+    """Find an equilibrated constant-composition burning state, if supported."""
+    if not isinstance(abundances,Abundances) or not isinstance(shells,int) or isinstance(shells,bool) or shells<2:
+        raise ValueError("initial isotope mix and >=2 shells required")
+    edges=np.linspace(0,boundary.mass_g,shells+1)
+    edges[-1]=boundary.mass_g
+    x=np.tile(abundances.X,(shells,1))
+    p=solve_mass_structure(boundary,scales,abundances,opacity,
+                           lambda s:evaluate(s.density_cgs,s.temperature_k,s.composition,
+                                             screening=screening).heat_erg_g_s,
+                           initial=initial_profile,tolerance=tolerance,points=points)
+    _check_domain(p)
+    local=[evaluate(float(d),float(t),abundances,screening=screening)
+           for d,t in zip(_sample(p,_centers(edges),"density_cgs"),_sample(p,_centers(edges),"temperature_k"))]
+    return EvolutionState(0.,edges,x,p,screening,None,0,
+                          np.array([v.pp_heat_erg_g_s for v in local]),
+                          np.array([v.cno_heat_erg_g_s for v in local]),
+                          np.array([v.reaction_neutrino_erg_g_s for v in local]))
+
+
+def _integral_on_mass(x, values, M):
+    return float(simpson(values*(3*M*x*x),x=x))
+
+
+def _global_ledger(old,new,dt,gross,nu):
+    # Interpolate both hydrostatic solutions on a fine common mass-coordinate
+    # grid, independently from the shell-integrated nuclear network.
+    M=old.mass_total_g
+    x=np.linspace(0,1,max(2001,2*len(old.mass_g),2*len(new.mass_g)))
+    m=M*x**3
+    u_old=1.5*_sample(old,m,"pressure_cgs")/_sample(old,m,"density_cgs")
+    u_new=1.5*_sample(new,m,"pressure_cgs")/_sample(new,m,"density_cgs")
+    r_old=_sample(old,m,"radius_cm");r_new=_sample(new,m,"radius_cm")
+    omega=np.zeros_like(x)
+    omega[1:]=G_CGS*m[1:]*(1/r_old[1:]-1/r_new[1:])
+    du=_integral_on_mass(x,u_new-u_old,M)
+    dg=_integral_on_mass(x,omega,M)
+    dv=4*math.pi/3*(new.radius_surface_cm-old.radius_surface_cm)*(
+        new.radius_surface_cm**2+new.radius_surface_cm*old.radius_surface_cm+old.radius_surface_cm**2)
+    pwork=.5*(old.surface_pressure_cgs+new.surface_pressure_cgs)*dv
+    # The structure BVP carries time-averaged net source for this implicit step.
+    emitted=new.surface_luminosity*dt
+    err=gross-nu-emitted-du-dg-pwork
+    return EnergyLedger(gross,nu,emitted,du,dg,pwork,err,abs(err)/max(abs(gross),1e-12))
+
+
+def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
+            duration_s,*,screening,tolerance=1e-7,points=1001,
+            max_iterations=12,iteration_tolerance=1e-6):
+    """Iterate a time-centered burn and coupled structure, reject on failure.
+
+    Abundance and structure step limits are explicit. This API accepts one
+    proposed step only, so caller may retry a smaller dt from the same state.
+    No state is mutated on failure. Full stellar tracks remain unverified.
+    """
+    dt=positive(duration_s,"duration")
+    if not isinstance(state,EvolutionState) or state.profile.mass_total_g!=boundary.mass_g:
+        raise ValueError("state and boundary mass mismatch")
+    if screening!=state.screening:
+        raise ValueError("screening cannot change across an evolution step")
+    if state.profile.tau!=boundary.tau or (boundary.temperature_k is not None and
+            abs(state.profile.temperature_k[-1]/boundary.temperature_k-1)>1e-5):
+        raise ValueError("matching temperature/tau changed")
+    if state.profile.surface_pressure_cgs!=boundary.pressure_cgs:
+        raise ValueError("changing outer pressure unsupported")
+    if not math.isfinite(state.age_s+dt) or state.age_s+dt<=state.age_s:
+        raise ValueError("time step not representable")
+    if not isinstance(max_iterations,int) or not 2<=max_iterations<=100:
+        raise ValueError("max_iterations must be 2..100")
+    if not 1e-9<=iteration_tolerance<=1e-3:
+        raise ValueError("coupling tolerance outside supported range")
+    old=state.profile
+    _check_domain(old)
+    edges=state.mass_edges_g; m=_centers(edges); dm=np.diff(edges)
+    old_temperature=_sample(old,m,"temperature_k")
+    old_density=_sample(old,m,"density_cgs")
+    # Require hydrostatic evolution slow compared to global dynamical time.
+    dyn=math.sqrt(old.radius_surface_cm**3/(G_CGS*boundary.mass_g))
+    if dt<100*dyn:
+        raise BurningError("not quasi-static on specified timestep")
+    trial=old
+    trial_x=state.shell_mass_fractions
+    for it in range(1,max_iterations+1):
+        # Time-centered composition integration; old accepted state unchanged.
+        t=.5*(old_temperature+_sample(trial,m,"temperature_k"))
+        d=.5*(old_density+_sample(trial,m,"density_cgs"))
+        conv=_sample(trial,m,"nabla_rad")>.4
+        source_x=mix_shells(edges,state.shell_mass_fractions,conv)
+        steps=[burn(float(di),float(ti),Abundances(tuple(x)),dt,screening=screening)
+               for di,ti,x in zip(d,t,source_x)]
+        new_x=mix_shells(edges,np.array([s.abundances.X for s in steps]),conv)
+        q=np.array([s.heat_erg_g/dt for s in steps])
+        if np.max(abs(new_x-state.shell_mass_fractions))>.01:
+            raise BurningError("composition change >0.01 per step; retry smaller dt")
+        comp=_composition(edges,new_x)
+        def net(s):
+            P0=float(_sample(old,s.mass_g,"pressure_cgs"))
+            d0=float(_sample(old,s.mass_g,"density_cgs"))
+            u0=1.5*P0/d0
+            u=s.specific_internal_energy
+            work=.5*(s.pressure_cgs+P0)*(1/s.density_cgs-1/d0)
+            # Reaction neutrinos are already subtracted from q.
+            return float(np.interp(s.mass_g,m,q))-(u-u0+work)/dt
+        updated=solve_mass_structure(boundary,scales,comp,opacity,net,
+                                     initial=trial,tolerance=tolerance,points=points)
+        _check_domain(updated)
+        radius_change=abs(updated.radius_surface_cm/old.radius_surface_cm-1)
+        thermal_change=max(np.max(abs(_sample(updated,m,"temperature_k")/old_temperature-1)),
+                           np.max(abs(_sample(updated,m,"density_cgs")/old_density-1)))
+        if max(radius_change,thermal_change)>.02:
+            raise BurningError("structure change >2% per step; retry smaller dt")
+        delta=max(np.max(abs(_sample(updated,m,"temperature_k")/_sample(trial,m,"temperature_k")-1)),
+                  np.max(abs(_sample(updated,m,"density_cgs")/_sample(trial,m,"density_cgs")-1)),
+                  abs(updated.radius_surface_cm/trial.radius_surface_cm-1),
+                  np.max(abs(new_x-trial_x)))
+        newconv=_sample(updated,m,"nabla_rad")>.4
+        if delta<=iteration_tolerance and np.array_equal(conv,newconv):
+            gross=float(dm @ np.array([s.gross_erg_g for s in steps]))
+            nu=float(dm @ np.array([s.reaction_neutrino_erg_g for s in steps]))
+            ledger=_global_ledger(old,updated,dt,gross,nu)
+            if ledger.relative_residual>.01:
+                raise BurningError(f"global first-law residual {ledger.relative_residual:.6g} > 1%; reject")
+            return EvolutionState(state.age_s+dt,edges,new_x,updated,screening,ledger,it,
+                                  np.array([s.pp_heat_erg_g/dt for s in steps]),
+                                  np.array([s.cno_heat_erg_g/dt for s in steps]),
+                                  np.array([s.reaction_neutrino_erg_g/dt for s in steps]))
+        trial=updated; trial_x=new_x
+    raise BurningError("coupled burn/structure did not converge; retry smaller dt")
+
+def make_checkpoint(state: EvolutionState, configuration_id: str):
+    """JSON checkpoint. Caller freezes configuration (including opacity law).
+
+    A configuration ID must be supplied again at restart; this deliberately
+    does not deserialize executable user-provided callbacks.
+    """
+    if not isinstance(configuration_id,str) or not configuration_id.strip():
+        raise ValueError("nonempty configuration ID required")
+    def record(obj):
+        return {f.name:(getattr(obj,f.name).tolist() if isinstance(getattr(obj,f.name),np.ndarray)
+                        else getattr(obj,f.name)) for f in fields(obj)}
+    data=record(state)
+    data["profile"]=record(state.profile)
+    data["energy"]=record(state.energy) if state.energy is not None else None
+    return json.dumps({"schema":1,"configuration_id":configuration_id,
+                       "rate_sha256":_DATA["rate_sha256"],"state":data},allow_nan=False)
+
+
+def restore_checkpoint(text,configuration_id):
+    data=json.loads(text)
+    if (data.get("schema")!=1 or data.get("configuration_id")!=configuration_id
+        or not isinstance(configuration_id,str) or not configuration_id.strip()
+        or data.get("rate_sha256")!=_DATA["rate_sha256"]):
+        raise ValueError("incompatible evolution checkpoint")
+    s=data["state"]
+    s["profile"]=MassProfile(**s["profile"])
+    if s["energy"] is not None:
+        s["energy"]=EnergyLedger(**s["energy"])
+        if not all(math.isfinite(getattr(s["energy"],f.name)) for f in fields(EnergyLedger)):
+            raise ValueError("nonfinite checkpoint ledger")
+    return EvolutionState(**s)
+
+
+@dataclass(frozen=True)
+class EvolutionTrack:
+    states: tuple[EvolutionState,...]
+    status: str
+    rejected_steps: int
+    diagnostic: str | None
+
+    @property
+    def cumulative_energy_residual(self):
+        ls=[s.energy for s in self.states[1:] if s.energy is not None]
+        if not ls:
+            return None
+        return abs(math.fsum(l.unexplained_erg for l in ls))/max(abs(math.fsum(l.nuclear_erg for l in ls)),1e-12)
+
+
+def evolve(initial,boundary,scales,opacity,*,duration_s,initial_step_s,min_step_s,
+           max_steps,screening,**solver_options):
+    """Adaptive proposal/retry, never continue from a rejected state.
+
+    Return a reason distinct from successful core depletion. No extrapolation
+    past unsupported burning/structure domains.
+    """
+    duration=positive(duration_s,"duration")
+    step=positive(initial_step_s,"initial step")
+    minimum=positive(min_step_s,"minimum step")
+    if minimum>step or not isinstance(max_steps,int) or isinstance(max_steps,bool) or max_steps<1:
+        raise ValueError("invalid timestep policy")
+    end=initial.age_s+duration
+    if not math.isfinite(end) or end<=initial.age_s:
+        raise ValueError("invalid end time")
+    history=[initial]; rejected=0
+    for _ in range(max_steps):
+        old=history[-1]
+        if old.central_hydrogen<=1e-4:
+            return EvolutionTrack(tuple(history),"core_h_depleted",rejected,None)
+        if old.age_s>=end:
+            return EvolutionTrack(tuple(history),"end_time",rejected,None)
+        proposal=min(step,end-old.age_s)
+        floor=min(minimum,proposal)
+        while True:
+            try:
+                new=advance(old,boundary,scales,opacity,proposal,screening=screening,**solver_options)
+                break
+            except (BurningError,StructureError) as exc:
+                rejected+=1
+                if proposal/2<floor:
+                    return EvolutionTrack(tuple(history),"rejected",rejected,str(exc))
+                proposal/=2
+        history.append(new)
+        step=min(step*1.5,proposal*1.5)
+    last=history[-1]
+    reason=("core_h_depleted" if last.central_hydrogen<=1e-4 else
+            "end_time" if last.age_s>=end else "max_steps")
+    return EvolutionTrack(tuple(history),reason,rejected,None)
+
