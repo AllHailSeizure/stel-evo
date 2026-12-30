@@ -13,6 +13,7 @@ import numpy as np
 from scipy.integrate import solve_ivp
 
 from .microphysics import K_B_CGS, M_U_CGS
+from .be7_capture import Be7CaptureTable
 
 _DATA = json.loads(files("stel_evo").joinpath("hydrogen_rates.json").read_text(encoding="utf-8"))
 SPECIES = tuple(x["name"] for x in _DATA["isotopes"])
@@ -24,6 +25,7 @@ Q_MEV = np.array([r["q_mev"] for r in _DATA["reactions"]])
 NU_MEV = np.array([r["neutrino_mev"] for r in _DATA["reactions"]])
 PP = np.array([r["group"] == "pp" for r in _DATA["reactions"]])
 CAPTURE = np.array([r["weak"] == "capture" for r in _DATA["reactions"]])
+_BE7_EC = REACTIONS.index("be7ec")
 MEV_PER_MOL = 1.602176634e-6 * 6.02214076e23
 E_ESU = 4.80320471257e-10
 _R = np.zeros((len(REACTIONS), len(A)), dtype=int)
@@ -126,10 +128,16 @@ def _weak_screen(rho, t, y, reachable=None):
     return np.exp(h)
 
 
-def _flux(rate, rho, t, y, screen, reachable=None):
+def _flux(rate, rho, t, y, screen, reachable=None, be7_capture=None):
     lam = rate * rho**_DENS_POWER / _SYMMETRY
     # Reaclib electron capture has an extra rho*Ye (already in density power).
-    lam = np.where(CAPTURE, lam * float(Z @ y), lam)
+    ye=float(Z @ y)
+    lam = np.where(CAPTURE, lam * ye, lam)
+    # This externally supplied total probability is per Be7 nucleus; unlike
+    # the REACLIB coefficient it already incorporates rho*Ye and the plasma
+    # capture physics. Do not multiply the density factor again.
+    if be7_capture is not None and (reachable is None or reachable[_BE7_EC]):
+        lam[_BE7_EC]=be7_capture.rate(rho*ye,t)
     if screen == "weak_debye":
         lam *= _weak_screen(rho,t,y,reachable)
     if reachable is not None:
@@ -149,6 +157,7 @@ class ReactionState:
     screening: str
     thermal_neutrino_erg_g_s: float | None = None
     provenance: str = "candidate-reaclib-20250330-ame2020; thermal neutrinos unsupported"
+    be7_capture_sha256: str | None = None
 
 
 def _screening(screen):
@@ -156,19 +165,30 @@ def _screening(screen):
         raise ValueError("choose explicit screening 'none' or 'weak_debye'")
 
 
-def evaluate(density_cgs, temperature_k, abundances, *, screening):
+def _capture_source(be7_capture):
+    if be7_capture is not None and not isinstance(be7_capture,Be7CaptureTable):
+        raise TypeError("be7_capture must be an authenticated Be7CaptureTable")
+    return None if be7_capture is None else be7_capture.sha256
+
+
+def evaluate(density_cgs, temperature_k, abundances, *, screening, be7_capture=None):
     if not isinstance(abundances, Abundances):
         raise TypeError("abundances must be Abundances")
     _screening(screening)
     rho, t, y = _density(density_cgs), _temperature(temperature_k), abundances.Y
-    flux = _flux(coefficients(t),rho,t,y,screening)
+    capture_sha=_capture_source(be7_capture)
+    flux = _flux(coefficients(t),rho,t,y,screening,be7_capture=be7_capture)
     rhs = _S @ flux
     heat = flux*(Q_MEV-NU_MEV)*MEV_PER_MOL
     if np.any(~np.isfinite(flux)) or np.any(flux < 0) or np.any(~np.isfinite(rhs)) or np.any(~np.isfinite(heat)):
         raise BurningError("invalid local rate")
     pp, cno = float(math.fsum(heat[PP])), float(math.fsum(heat[~PP]))
     return ReactionState(flux,rhs,float(flux @ Q_MEV*MEV_PER_MOL),
-                         float(flux @ NU_MEV*MEV_PER_MOL),pp+cno,pp,cno,screening)
+                         float(flux @ NU_MEV*MEV_PER_MOL),pp+cno,pp,cno,screening,
+                         provenance=("candidate-reaclib-20250330-ame2020; thermal neutrinos unsupported"
+                                     if capture_sha is None else
+                                     "candidate-reaclib-20250330-ame2020 with Vescovi2019 Be7 table; thermal neutrinos unsupported"),
+                         be7_capture_sha256=capture_sha)
 
 
 def _reachable_reactions(y0):
@@ -199,10 +219,11 @@ class BurnStep:
     energy_residual: float
     accepted_steps: int
     attempts: int
+    be7_capture_sha256: str | None = None
 
 
 def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
-         rtol=1e-8, atol=1e-22, method="BDF", max_retries=3):
+         rtol=1e-8, atol=1e-22, method="BDF", max_retries=3, be7_capture=None):
     """Constant thermodynamic state, stiff time integration; immutable input.
 
     Rejected solver trajectories never advance the public state. Rate
@@ -221,13 +242,14 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
         raise ValueError("unsupported integration method or tolerance")
     if not isinstance(max_retries,int) or isinstance(max_retries,bool) or not 0 <= max_retries <= 5:
         raise ValueError("max_retries must be integer 0..5")
+    capture_sha=_capture_source(be7_capture)
     y0=abundances.Y
     initial=np.r_[y0,np.zeros(len(REACTIONS))]
     rates=coefficients(t)
     reachable=_reachable_reactions(y0)
 
     def rhs(_, state):
-        f=_flux(rates,rho,t,state[:len(A)],screening,reachable)
+        f=_flux(rates,rho,t,state[:len(A)],screening,reachable,be7_capture)
         return np.r_[_S @ f,f]
 
     for attempt in range(max_retries+1):
@@ -256,7 +278,7 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
         if gross>1e9 and residual>1e-5:
             continue
         return BurnStep(Abundances(tuple(end*A)),duration,ext,gross,nu,gross-nu,pp,cno,
-                        drift,residual,len(result.t)-1,attempt+1)
+                        drift,residual,len(result.t)-1,attempt+1,capture_sha)
     raise BurningError("no admissible burn step after retries")
 
 

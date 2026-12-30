@@ -42,7 +42,7 @@ cumulative step residual above 1% and reject changes above 0.01 absolute
 isotope mass fraction, 2% structure, or non-quasi-static duration; the
 adaptive driver can retry a smaller step from the identical accepted state.
 The event is central reconstructed H mass fraction <=1e-4, not a fixed age.
-Checkpoints are JSON (schema 2 records the EOS; legacy schema 1 is gas-only), bound to a caller-supplied frozen configuration ID and
+Checkpoints are JSON (schema 3 records the EOS and optional pinned Be7 source; schema 2 records only EOS; legacy schema 1 is gas-only), bound to a caller-supplied frozen configuration ID and
 rate-source hash; callables are not deserialized, so the caller must supply
 the same boundary/scales/opacity law and screening to resume. Outputs
 distinguish failed attempts from accepted steps and preserve shell heat
