@@ -4,7 +4,7 @@ STEL-EVO is an independent one-dimensional stellar structure and evolution engin
 
 The initial scope is Newtonian, spherical, nonrotating single stars. The roadmap progresses from verified hydrostatic equilibrium through thermodynamic microphysics, nuclear reactions, hydrogen and helium burning, and eventually the advanced burning shells of massive stars. Stellar atmospheres, dynamical core collapse, instrumentation and rendering are separate engines or consumers.
 
-**Status:** project bootstrap, no physical solver implemented yet. The first milestone is analytic and independent verification of static polytropic stellar models; this is not yet a prediction of real stars.
+**Status:** M1 implements and verifies static hydrostatic Lane–Emden polytropes. This is not yet stellar evolution or a prediction of real stars. See [the numerical model and verification instructions](docs/polytropes.md).
 
 See the [project wiki](https://github.com/AllHailSeizure/stel-evo/wiki) and [milestones](https://github.com/AllHailSeizure/stel-evo/milestones) for the scientific roadmap, assumptions, and acceptance gates.
 
