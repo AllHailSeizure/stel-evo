@@ -260,3 +260,24 @@ def test_moving_convective_boundary_conserves_trace_inventory():
     new=np.array([0.,2.,5.,7.,10.])
     mapped=remap_shells(edges,second,new)
     np.testing.assert_allclose(np.diff(new)@mapped,initial,rtol=1e-12,atol=0)
+
+
+def test_classical_weak_screening_pep_suppression():
+    # Independent SI Debye-radius derivation, including both electrons and ions.
+    # The pp pair charge is +1; pep includes an initial electron, giving -1.
+    mix=Abundances.from_mass_fractions({"p":.70,"he4":.30})
+    rho,T=100.,15e6
+    eps0=8.8541878128e-12
+    e=1.602176634e-19
+    k=1.380649e-23
+    mu=1.66053906660e-27
+    n_H=rho*1000*.7/mu
+    n_He=rho*1000*.3/(4*mu)
+    n_e=n_H+2*n_He
+    debye=math.sqrt(eps0*k*T/(e*e*(n_H+4*n_He+n_e)))
+    exponent=e*e/(4*math.pi*eps0*debye*k*T)
+    bare=evaluate(rho,T,mix,screening="none")
+    screened=evaluate(rho,T,mix,screening="weak_debye")
+    assert screened.flux[REACTIONS.index("pp")]/bare.flux[REACTIONS.index("pp")]==pytest.approx(math.exp(exponent),rel=1e-8)
+    assert screened.flux[REACTIONS.index("pep")]/bare.flux[REACTIONS.index("pep")]==pytest.approx(math.exp(-exponent),rel=1e-8)
+    assert screened.flux[REACTIONS.index("pep")]<bare.flux[REACTIONS.index("pep")]
