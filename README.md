@@ -1,44 +1,24 @@
-# Sim Template
+# STEL-EVO
 
-Start a Python simulation with a place for the model, tests for the installed package, and a review process for scientific results. The starter has no runtime dependencies. Add a solver and its independent reference when you know what you want to measure.
+STEL-EVO is an independent one-dimensional stellar structure and evolution engine, planned as the first component of STEL Kit. Its purpose is to compute how the interior of a star changes as a consequence of physical processes, not to play back precomputed evolutionary tracks.
 
-## Start a Simulation
+The initial scope is Newtonian, spherical, nonrotating single stars. The roadmap progresses from verified hydrostatic equilibrium through thermodynamic microphysics, nuclear reactions, hydrogen and helium burning, and eventually the advanced burning shells of massive stars. Stellar atmospheres, dynamical core collapse, instrumentation and rendering are separate engines or consumers.
 
-1. Choose **[Use this template](https://github.com/AllHailSeizure/sim-template/generate)**, name the repository, and clone it. Use `master` as the default branch.
-2. In a Python 3.11+ virtual environment, run the following from the new checkout.
+**Status:** project bootstrap, no physical solver implemented yet. The first milestone is analytic and independent verification of static polytropic stellar models; this is not yet a prediction of real stars.
 
-   ```sh
-   python scripts/prepare_package.py
-   python -m pip install -e ".[dev]"
-   python -m pytest
-   python scripts/repo_hygiene.py
-   ```
+See the [project wiki](https://github.com/AllHailSeizure/stel-evo/wiki) and [milestones](https://github.com/AllHailSeizure/stel-evo/milestones) for the scientific roadmap, assumptions, and acceptance gates.
 
-3. Commit the renamed package and `pyproject.toml` as part of the initial setup. Update the project description and replace this README with the question your simulation answers, how to run it, and the limits of the model.
-4. Put the outline in the wiki. Create milestone `M1` and use **New issue → Milestone task** for the first measurable goal. For example, `1.1 — Verify the zero-force limit` could compare a trajectory with constant-velocity motion.
+## Development
 
-## Package Names
+Python 3.11 or newer. From the repository root:
 
-The setup command reads the Git remote named `origin`. GitHub Actions uses the repository name directly. CI, distribution builds, and publication work from a fresh copy of this template without a manual name edit.
+```sh
+python -m pip install -e ".[dev]"
+python -m pytest
+python scripts/repo_hygiene.py
+```
 
-| Repository | PyPI distribution | Python import | Source |
-| --- | --- | --- | --- |
-| `Wave-Lab` | `wave-lab` | `wave_lab` | `src/wave_lab/` |
-| `Orbit` | `orbit` | `orbit` | `src/orbit/` |
-| `2D-Lab` | `2d-lab` | `sim_2d_lab` | `src/sim_2d_lab/` |
+Distribution: `stel-evo` (planned PyPI release); import: `stel_evo`. No release or observational accuracy claim is made yet. Numerical results must be reproducible and tied to the exact source revision. Future stellar atmosphere coupling will use a documented boundary-state contract with explicit units and provenance; neither Simularity nor GRITE is a required dependency.
 
-Run setup before writing package imports. Repeating it with the same name is safe. It refuses to overwrite an existing directory or rename a project that already has a different custom name.
+[Contributing](CONTRIBUTING.md) · [MIT license](LICENSE.md)
 
-## Repository Setup
-
-Each new repository needs its own settings.
-
-- Enable Codex review for the repository. Require pull requests to `master` with `Hygiene`, `Tests`, and `Codex review gate` as required checks. See [Contributing](CONTRIBUTING.md) for the review loop.
-- For public repositories, allow `pull_request_target` for `codex-gate.yml`, `codex-review.yml`, and `automerge.yml` in the repository’s Actions policy.
-- The [shared workflows](https://github.com/AllHailSeizure/.github) keep PRs up to date and support the optional `review` and `automerge` labels. Only the review label shortcut needs a `CODEX_REVIEW_TOKEN` secret. The direct `@codex review` comment works with the Codex app enabled.
-
-## Distributions and Releases
-
-**Wheels** builds and tests the wheel and source distribution on Linux, macOS, and Windows. **Publish** takes a version on manual dispatch, derives the package name from the repository, and checks CI for the selected commit before staging a GitHub release and publishing to PyPI. See the [release instructions](CONTRIBUTING.md#releases) before the first release.
-
-[MIT license](LICENSE.md)

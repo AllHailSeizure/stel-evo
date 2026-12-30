@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sim-template"
+name = "stel-evo"
 version = "0.0.0"
-description = "A starting point for a scientific simulation"
+description = "An independently verified one-dimensional stellar structure and evolution engine"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -22,3 +22,4 @@ where = ["src"]
 pythonpath = ["scripts"]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"
+
