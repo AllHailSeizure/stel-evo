@@ -173,3 +173,14 @@ def test_shell_mixing_remap_and_rejected_state():
     with pytest.raises(ValueError):
         burn(1,15e6,x,-1,screening="none")
     assert x.X==tuple(xs[0])
+
+
+def test_screened_burn_does_not_activate_unreachable_catalysts():
+    a=Abundances.from_mass_fractions({"p":.7,"he4":.3})
+    local=evaluate(100,15e6,a,screening="weak_debye")
+    assert local.cno_heat_erg_g_s==0
+    for method in ("BDF","Radau"):
+        b=burn(100,15e6,a,1e11,screening="weak_debye",method=method)
+        assert b.abundances.X[0]<.7
+        assert b.cno_heat_erg_g==0
+        assert all(b.abundances.X[SPECIES.index(n)]==0 for n in ("c12","n14","o16"))

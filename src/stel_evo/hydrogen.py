@@ -99,7 +99,7 @@ def coefficients(temperature_k):
     return np.array([np.exp(c @ features).sum() for c in _COEFF])
 
 
-def _weak_screen(rho, t, y):
+def _weak_screen(rho, t, y, reachable=None):
     # Classical inverse Debye radius squared: 4 pi e^2/(kT)*(n_e+sum Z_i² n_i).
     inverse_debye = math.sqrt(4*math.pi*E_ESU**2*rho / (M_U_CGS*K_B_CGS*t) *
                               float((Z + Z*Z) @ y))
@@ -107,17 +107,21 @@ def _weak_screen(rho, t, y):
     # Require weak pair coupling for active channels only. Trial Newton
     # iterates may have slightly negative trace abundances.
     active = np.prod(np.where(_R > 0, y[None, :] ** _R, 1), axis=1) > 0
+    if reachable is not None:
+        active &= reachable
     if np.any(h[active] > .2):
         raise BurningError("weak Debye screening pair exponent exceeds 0.2")
     return np.exp(h)
 
 
-def _flux(rate, rho, t, y, screen):
+def _flux(rate, rho, t, y, screen, reachable=None):
     lam = rate * rho**_DENS_POWER / _SYMMETRY
     # Reaclib electron capture has an extra rho*Ye (already in density power).
     lam = np.where(CAPTURE, lam * float(Z @ y), lam)
     if screen == "weak_debye":
-        lam *= _weak_screen(rho,t,y)
+        lam *= _weak_screen(rho,t,y,reachable)
+    if reachable is not None:
+        lam = np.where(reachable,lam,0.)
     return lam * np.prod(y[None,:] ** _R, axis=1)
 
 
@@ -154,6 +158,20 @@ def evaluate(density_cgs, temperature_k, abundances, *, screening):
     return ReactionState(flux,rhs,float(flux @ Q_MEV*MEV_PER_MOL),
                          float(flux @ NU_MEV*MEV_PER_MOL),pp+cno,pp,cno,screening)
 
+
+def _reachable_reactions(y0):
+    """Graph reachability: absent catalyst families cannot be generated.
+
+    Finite-difference Newton perturbations must not activate reactions which
+    cannot physically occur from the supplied initial species.
+    """
+    present = y0 > 0
+    while True:
+        reachable = np.all((_R == 0) | present[None, :],axis=1)
+        expanded = present | np.any(_S[:,reachable] > 0,axis=1)
+        if np.array_equal(expanded,present):
+            return reachable
+        present=expanded
 
 @dataclass(frozen=True)
 class BurnStep:
@@ -194,9 +212,10 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
     y0=abundances.Y
     initial=np.r_[y0,np.zeros(len(REACTIONS))]
     rates=coefficients(t)
+    reachable=_reachable_reactions(y0)
 
     def rhs(_, state):
-        f=_flux(rates,rho,t,state[:len(A)],screening)
+        f=_flux(rates,rho,t,state[:len(A)],screening,reachable)
         return np.r_[_S @ f,f]
 
     for attempt in range(max_retries+1):
