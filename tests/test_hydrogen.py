@@ -130,7 +130,7 @@ def test_beta_decay_and_identical_collision():
     assert f[0]==pytest.approx(50*coefficients(15e6)[0],rel=1e-10)
 
 
-@pytest.mark.parametrize("t",[15e6,30e6])
+@pytest.mark.parametrize("t",[10e6,15e6,30e6])
 def test_independent_stiff_trajectory(t):
     a=Abundances.from_mass_fractions(MIXED)
     duration=1e13
@@ -138,14 +138,21 @@ def test_independent_stiff_trajectory(t):
     # Separate equations integrate isotopes and gross/nu energy in molar MeV,
     # not the production step's integrated reaction extents.
     def rhs(_,s):
-        _,dy,q,nu=ref_rhs(t,100,s[:len(A)],rates)
-        return np.r_[dy,q/MOLAR_ENERGY,nu/MOLAR_ENERGY]
-    oracle=solve_ivp(rhs,(0,duration),np.r_[a.Y,0.,0.],method="Radau",rtol=2e-11,atol=1e-24)
+        f,dy,q,nu=ref_rhs(t,100,s[:len(A)],rates)
+        by_group={"pp":0.,"cno":0.}
+        masses={i["name"]:i["atomic_mass_excess_mev"] for i in SOURCE["isotopes"]}
+        for reaction,flux in zip(SOURCE["reactions"],f):
+            q_local=sum(masses[n] for n in reaction["reactants"])-sum(masses[n] for n in reaction["products"])
+            by_group[reaction["group"]]+=flux*(q_local-reaction["neutrino_mev"])
+        return np.r_[dy,q/MOLAR_ENERGY,nu/MOLAR_ENERGY,by_group["pp"],by_group["cno"]]
+    oracle=solve_ivp(rhs,(0,duration),np.r_[a.Y,0.,0.,0.,0.],method="Radau",rtol=2e-11,atol=1e-24)
     assert oracle.success
     b=burn(100,t,a,duration,screening="none")
     np.testing.assert_allclose(b.abundances.Y,oracle.y[:len(A),-1],rtol=1e-4,atol=1e-16)
-    assert b.gross_erg_g==pytest.approx(oracle.y[-2,-1]*MOLAR_ENERGY,rel=1e-4)
-    assert b.reaction_neutrino_erg_g==pytest.approx(oracle.y[-1,-1]*MOLAR_ENERGY,rel=1e-4)
+    assert b.gross_erg_g==pytest.approx(oracle.y[-4,-1]*MOLAR_ENERGY,rel=1e-4)
+    assert b.reaction_neutrino_erg_g==pytest.approx(oracle.y[-3,-1]*MOLAR_ENERGY,rel=1e-4)
+    assert b.pp_heat_erg_g==pytest.approx(oracle.y[-2,-1]*MOLAR_ENERGY,rel=1e-4)
+    assert b.cno_heat_erg_g==pytest.approx(oracle.y[-1,-1]*MOLAR_ENERGY,rel=1e-4)
     assert b.max_baryon_drift<=1e-10
     assert b.energy_residual<=1e-5
     assert b.abundances.X[0]<a.X[0]
@@ -184,3 +191,72 @@ def test_screened_burn_does_not_activate_unreachable_catalysts():
         assert b.abundances.X[0]<.7
         assert b.cno_heat_erg_g==0
         assert all(b.abundances.X[SPECIES.index(n)]==0 for n in ("c12","n14","o16"))
+
+
+def test_pp_and_cno_dominance_and_non_equilibrium():
+    mix=Abundances.from_mass_fractions(MIXED)
+    low=burn(100,10e6,mix,1e13,screening="none")
+    high=burn(100,30e6,mix,1e13,screening="none")
+    assert low.pp_heat_erg_g>100*low.cno_heat_erg_g
+    assert high.cno_heat_erg_g>100*high.pp_heat_erg_g
+    # The originally absent He3 is still produced, not imposed at equilibrium.
+    assert low.abundances.X[SPECIES.index("he3")]>0
+    assert evaluate(100,10e6,low.abundances,screening="none").dydt[SPECIES.index("he3")]>0.
+
+
+def test_stiff_reject_retry_does_not_advance_on_invalid_step(monkeypatch):
+    from types import SimpleNamespace
+    from stel_evo import hydrogen as module
+    original=module.solve_ivp
+    calls=[]
+    def first_bad(*args,**kw):
+        calls.append(1)
+        if len(calls)==1:
+            y0=args[2].copy()
+            y0[0]=-1e-8
+            return SimpleNamespace(y=y0[:,None],success=True,t=[args[1][-1]])
+        return original(*args,**kw)
+    monkeypatch.setattr(module,"solve_ivp",first_bad)
+    a=Abundances.from_mass_fractions({"p":.7,"he4":.3})
+    b=burn(100,15e6,a,1e11,screening="none")
+    assert b.attempts==2 and b.duration_s==1e11 and a.X[0]==.7
+    def all_bad(*args,**kwargs):
+        bad=args[2].copy(); bad[0]=-1e-8
+        return SimpleNamespace(y=bad[:,None],success=True,t=[args[1][-1]])
+    monkeypatch.setattr(module,"solve_ivp",all_bad)
+    with pytest.raises(BurningError):
+        burn(100,15e6,a,1e11,screening="none",max_retries=1)
+    assert a.X[0]==.7
+
+
+
+def test_two_body_conservation_limited_analytic_fixture(monkeypatch):
+    from stel_evo import hydrogen as module
+    # Manufactured single pp reaction: demonstrate the identical-particle
+    # factor in an integrated analytic two-body test, not a physical pp rate.
+    k=1e-12
+    rates=np.zeros(len(REACTIONS))
+    rates[REACTIONS.index("pp")]=k
+    monkeypatch.setattr(module,"coefficients",lambda _:rates)
+    a=Abundances.from_mass_fractions({"p":1.})
+    b=burn(100,15e6,a,1e10,screening="none")
+    expected=1/(1+100*k*1e10)
+    assert b.abundances.Y[0]==pytest.approx(expected,rel=1e-6)
+    assert b.abundances.Y[1]==pytest.approx((1-expected)/2,rel=1e-6)
+    assert b.max_baryon_drift<=1e-10
+    assert b.energy_residual<=1e-5
+
+
+def test_moving_convective_boundary_conserves_trace_inventory():
+    edges=np.array([0.,1.,3.,6.,10.])
+    x=np.array([Abundances.from_mass_fractions({"p":p,"he4":1-p-tr,"c12":tr}).X
+                for p,tr in [(.4,1e-12),(.5,2e-12),(.6,0.),(.7,3e-12)]])
+    initial=np.diff(edges)@x
+    first=mix_shells(edges,x,[True,True,False,False])
+    second=mix_shells(edges,first,[False,True,True,False])
+    assert np.array_equal(second[0],first[0])
+    assert np.array_equal(second[3],first[3])
+    np.testing.assert_allclose(np.diff(edges)@second,initial,rtol=1e-12,atol=0)
+    new=np.array([0.,2.,5.,7.,10.])
+    mapped=remap_shells(edges,second,new)
+    np.testing.assert_allclose(np.diff(new)@mapped,initial,rtol=1e-12,atol=0)

@@ -65,7 +65,7 @@ def test_evolving_hot_model_and_checkpoint():
     assert step.age_s==1e12
     assert step.central_hydrogen<.7
     assert step.profile.radius_surface_cm!=state.profile.radius_surface_cm
-    assert step.energy.relative_residual<=.01
+    assert step.energy.relative_residual<=1e-5  # smooth manufactured profile control
     assert step.energy.nuclear_erg>step.energy.neutrino_erg>0
     assert step.profile.mass_total_g==state.profile.mass_total_g
     assert step.profile.max_rms_residual<=1e-5
