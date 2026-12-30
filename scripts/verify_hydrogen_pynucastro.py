@@ -31,8 +31,7 @@ def run():
     network=p.RateCollection(rates=select,do_screening=False)
     selected_ids={r.fname for r in select}
     omitted=[r for r in lib.get_rates() if r.fname not in selected_ids
-             and {str(n).lower() for n in r.reactants}<=set(h.SPECIES)
-             and {str(n).lower() for n in r.reactants}&{"p","d","he3"}]
+             and {str(n).lower() for n in r.reactants}<=set(h.SPECIES)]
     omitted_cases=[]
     mixes=[{"p":.70,"he4":.28,"c12":.003,"n14":.001,"o16":.016},
            {"he4":.98,"c12":.02},{"p":.70,"he4":.30}]
@@ -55,16 +54,21 @@ def run():
                 actual=h.evaluate(rho,t,a,screening="none")
                 errors["flux"]=max(errors["flux"],float(np.max(abs(actual.flux-fp)/np.maximum(abs(fp),1e-40))))
                 errors["rhs"]=max(errors["rhs"],float(np.max(abs(actual.dydt-yp)/np.maximum(abs(yp),1e-40))))
-                omitted_heat=sum(abs(r.eval_full_rate(state)*r.Q*h.MEV_PER_MOL) for r in omitted)
+                omitted_heat_terms=[(r.fname,abs(r.eval_full_rate(state)*r.Q*h.MEV_PER_MOL)) for r in omitted]
+                omitted_heat=sum(value for _,value in omitted_heat_terms)
+                top=sorted(omitted_heat_terms,key=lambda x:x[1],reverse=True)[:5]
+                if not np.isfinite(omitted_heat):
+                    raise RuntimeError("nonfinite omitted-channel audit")
                 omitted_cases.append({"T_K":t,"rho":rho,"mixture_index":mixes.index(mix),
                                       "absolute_omitted_gross_erg_g_s":omitted_heat,
                                       "included_gross_erg_g_s":actual.gross_erg_g_s,
+                                      "largest_omitted_channels":top,
                                       "ratio":omitted_heat/actual.gross_erg_g_s if actual.gross_erg_g_s>0 else None})
     assert errors["rate"]<=1e-6 and errors["flux"]<=1e-5 and errors["rhs"]<=1e-5,errors
     return {"version":p.__version__,"rate_sha256":digest,"cases":48,
             "max_scaled_relative_errors":errors,"reaction_names":[r.fname for r in select],
             "omission_audit":{"cases":omitted_cases,"count":len(omitted),
-                                "scope":"instantaneous included-reactant H/d/He3 channels only; no physical coverage claim"},
+                                "scope":"instantaneous all REACLIB omitted channels with reactants within original network; not a bound along evolving trajectories or for unavailable libraries; no physical coverage claim"},
             "scope":"same-source unscreened numerical evaluation, not physical rates validation"}
 
 
