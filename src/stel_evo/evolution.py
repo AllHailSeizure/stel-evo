@@ -1,6 +1,6 @@
 """Experimental quasi-static hydrogen evolution of a finite hot mass model.
 
-The underlying candidate gas-only EOS, rate, screening and boundary assumptions
+The underlying candidate fully ionized EOS, rate, screening and boundary assumptions
 are not a verified full-star main-sequence model. Unsupported layers halt.
 """
 from dataclasses import dataclass, fields
@@ -14,6 +14,7 @@ from scipy.interpolate import PchipInterpolator
 from .hydrogen import Abundances, A, SPECIES, BurningError, burn, evaluate, mix_shells, _DATA
 from .mass_structure import MassBoundary, MassProfile, MassState, solve_mass_structure
 from .microphysics import G_CGS, positive
+from .stellar_eos import specific_internal_energy
 from .structure import Scales, StructureError
 
 
@@ -97,14 +98,14 @@ def _check_domain(p):
     if (np.any(p.temperature_k<5e6) or np.any(p.temperature_k>4e7)
         or np.any(p.density_cgs<1.) or np.any(p.density_cgs>200.)):
         raise BurningError("profile outside candidate burning domain; cooler layers not validated")
-    # Candidate fully ionized ideal gas has no radiation or degeneracy
-    # pressure. A quantitative validity bound belongs to the open physics gate.
+    # Candidate fully ionized EOS (with optional radiation) has no degeneracy
+    # or partial ionization. The external physical validity gate remains open.
     if p.surface_luminosity<=0:
         raise BurningError("positive surface luminosity required")
 
 
 def initialize(boundary,scales,abundances,opacity,*,shells=16,screening,
-               initial_profile=None,tolerance=1e-7,points=1001):
+               initial_profile=None,tolerance=1e-7,points=1001,eos="ideal_gas"):
     """Find an equilibrated constant-composition burning state, if supported."""
     if not isinstance(abundances,Abundances) or not isinstance(shells,int) or isinstance(shells,bool) or shells<2:
         raise ValueError("initial isotope mix and >=2 shells required")
@@ -114,7 +115,7 @@ def initialize(boundary,scales,abundances,opacity,*,shells=16,screening,
     p=solve_mass_structure(boundary,scales,abundances,opacity,
                            lambda s:evaluate(s.density_cgs,s.temperature_k,s.composition,
                                              screening=screening).heat_erg_g_s,
-                           initial=initial_profile,tolerance=tolerance,points=points)
+                           initial=initial_profile,tolerance=tolerance,points=points,eos=eos)
     _check_domain(p)
     local=[evaluate(float(d),float(t),abundances,screening=screening)
            for d,t in zip(_sample(p,_centers(edges),"density_cgs"),_sample(p,_centers(edges),"temperature_k"))]
@@ -134,8 +135,12 @@ def _global_ledger(old,new,dt,gross,nu):
     M=old.mass_total_g
     x=np.linspace(0,1,max(2001,2*len(old.mass_g),2*len(new.mass_g)))
     m=M*x**3
-    u_old=1.5*_sample(old,m,"pressure_cgs")/_sample(old,m,"density_cgs")
-    u_new=1.5*_sample(new,m,"pressure_cgs")/_sample(new,m,"density_cgs")
+    if old.eos!=new.eos:
+        raise ValueError("EOS changed across evolution step")
+    def u(p):
+        return specific_internal_energy(_sample(p,m,"pressure_cgs"),_sample(p,m,"temperature_k"),
+                                        _sample(p,m,"density_cgs"),p.eos)
+    u_old,u_new=u(old),u(new)
     r_old=_sample(old,m,"radius_cm");r_new=_sample(new,m,"radius_cm")
     omega=np.zeros_like(x)
     omega[1:]=G_CGS*m[1:]*(1/r_old[1:]-1/r_new[1:])
@@ -182,6 +187,7 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
     old_density=_sample(old,m,"density_cgs")
     old_p_interp=_profile_interpolator(old,"pressure_cgs")
     old_rho_interp=_profile_interpolator(old,"density_cgs")
+    old_t_interp=_profile_interpolator(old,"temperature_k")
     # Require hydrostatic evolution slow compared to global dynamical time.
     dyn=math.sqrt(old.radius_surface_cm**3/(G_CGS*boundary.mass_g))
     if dt<100*dyn:
@@ -192,7 +198,7 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
         # Time-centered composition integration; old accepted state unchanged.
         t=.5*(old_temperature+_sample(trial,m,"temperature_k"))
         d=.5*(old_density+_sample(trial,m,"density_cgs"))
-        conv=_sample(trial,m,"nabla_rad")>.4
+        conv=_sample(trial,m,"nabla_rad")>_sample(trial,m,"nabla_ad")
         source_x=mix_shells(edges,state.shell_mass_fractions,conv)
         steps=[burn(float(di),float(ti),Abundances(tuple(x)),dt,screening=screening)
                for di,ti,x in zip(d,t,source_x)]
@@ -205,13 +211,13 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
             x=(s.mass_g/old.mass_total_g)**(1/3)
             P0=float(old_p_interp(x))
             d0=float(old_rho_interp(x))
-            u0=1.5*P0/d0
+            u0=specific_internal_energy(P0,float(old_t_interp(x)),d0,old.eos)
             u=s.specific_internal_energy
             work=.5*(s.pressure_cgs+P0)*(1/s.density_cgs-1/d0)
             # Reaction neutrinos are already subtracted from q.
             return float(np.interp(s.mass_g,m,q))-(u-u0+work)/dt
         updated=solve_mass_structure(boundary,scales,comp,opacity,net,
-                                     initial=trial,tolerance=tolerance,points=points)
+                                     initial=trial,tolerance=tolerance,points=points,eos=old.eos)
         _check_domain(updated)
         radius_change=abs(updated.radius_surface_cm/old.radius_surface_cm-1)
         thermal_change=max(np.max(abs(_sample(updated,m,"temperature_k")/old_temperature-1)),
@@ -222,7 +228,7 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
                   np.max(abs(_sample(updated,m,"density_cgs")/_sample(trial,m,"density_cgs")-1)),
                   abs(updated.radius_surface_cm/trial.radius_surface_cm-1),
                   np.max(abs(new_x-trial_x)))
-        newconv=_sample(updated,m,"nabla_rad")>.4
+        newconv=_sample(updated,m,"nabla_rad")>_sample(updated,m,"nabla_ad")
         if delta<=iteration_tolerance and np.array_equal(conv,newconv):
             gross=float(dm @ np.array([s.gross_erg_g for s in steps]))
             nu=float(dm @ np.array([s.reaction_neutrino_erg_g for s in steps]))
@@ -250,17 +256,24 @@ def make_checkpoint(state: EvolutionState, configuration_id: str):
     data=record(state)
     data["profile"]=record(state.profile)
     data["energy"]=record(state.energy) if state.energy is not None else None
-    return json.dumps({"schema":1,"configuration_id":configuration_id,
+    return json.dumps({"schema":2,"configuration_id":configuration_id,
                        "rate_sha256":_DATA["rate_sha256"],"state":data},allow_nan=False)
 
 
 def restore_checkpoint(text,configuration_id):
     data=json.loads(text)
-    if (data.get("schema")!=1 or data.get("configuration_id")!=configuration_id
+    if (data.get("schema") not in (1,2) or data.get("configuration_id")!=configuration_id
         or not isinstance(configuration_id,str) or not configuration_id.strip()
         or data.get("rate_sha256")!=_DATA["rate_sha256"]):
         raise ValueError("incompatible evolution checkpoint")
     s=data["state"]
+    # The old v1 checkpoint was gas-only and did not encode the EOS.
+    # v2 explicitly binds the thermodynamic model; do not silently default.
+    if data["schema"]==1:
+        if "eos" in s["profile"]:
+            raise ValueError("unexpected EOS in legacy checkpoint")
+    elif "eos" not in s["profile"]:
+        raise ValueError("EOS absent from v2 checkpoint")
     s["profile"]=MassProfile(**s["profile"])
     if s["energy"] is not None:
         s["energy"]=EnergyLedger(**s["energy"])

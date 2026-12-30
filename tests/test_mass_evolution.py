@@ -1,5 +1,6 @@
 """Bounded fixed-mass stellar-structure and hot truncated evolution controls."""
 import math
+import json
 import numpy as np
 import pytest
 
@@ -56,6 +57,11 @@ def test_evolving_hot_model_and_checkpoint():
                      initial_profile=initial,tolerance=1e-5,points=201)
     data=make_checkpoint(state,"hot-control-v1")
     restored=restore_checkpoint(data,"hot-control-v1")
+    legacy=json.loads(data)
+    legacy["schema"]=1
+    del legacy["state"]["profile"]["eos"]
+    old=restore_checkpoint(json.dumps(legacy),"hot-control-v1")
+    assert old.profile.eos=="ideal_gas"
     np.testing.assert_array_equal(restored.profile.temperature_k,state.profile.temperature_k)
     np.testing.assert_array_equal(restored.shell_mass_fractions,state.shell_mass_fractions)
     with pytest.raises(ValueError):

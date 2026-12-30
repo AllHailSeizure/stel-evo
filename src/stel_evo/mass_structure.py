@@ -1,6 +1,6 @@
 """Fixed baryonic mass hydrostatic reference, separate from M2 radius BVP.
 
-Fully ionized, gas-only EOS and efficient Schwarzschild transport. Pressure
+Fully ionized ideal gas or ideal gas plus thermal radiation EOS; efficient Schwarzschild transport. Pressure
 and temperature (or grey tau) are specified at a finite matching surface.
 This is not a calibrated stellar atmosphere or realistic stellar model.
 """
@@ -16,6 +16,7 @@ from .microphysics import (A_RAD_CGS, C_CGS, G_CGS, K_B_CGS, M_U_CGS,
                            nonnegative)
 from .structure import Scales, StructureError, grey_temperature
 from .hydrogen import Abundances
+from .stellar_eos import validate_eos, gas_radiation_density, adiabatic_gradient, specific_internal_energy
 
 
 @dataclass(frozen=True)
@@ -44,10 +45,15 @@ class MassState:
     temperature_k: float
     density_cgs: float
     composition: Abundances | Composition
+    eos: str = "ideal_gas"
 
     @property
     def specific_internal_energy(self):
-        return 1.5*self.pressure_cgs/self.density_cgs
+        return specific_internal_energy(self.pressure_cgs,self.temperature_k,self.density_cgs,self.eos)
+
+    @property
+    def nabla_ad(self):
+        return adiabatic_gradient(self.pressure_cgs,self.temperature_k,self.eos)
 
 
 def isotope_electron_scattering(state):
@@ -76,8 +82,10 @@ class MassProfile:
     max_rms_residual: float
     boundary_residual: float
     solver_nodes: int
+    eos: str = "ideal_gas"
 
     def __post_init__(self):
+        validate_eos(self.eos)
         names=("mass_g","radius_cm","pressure_cgs","temperature_k","density_cgs",
                "luminosity_erg_s","net_heating_erg_g_s","opacity_cgs","nabla_rad","nabla","convective")
         size=len(self.mass_g)
@@ -94,8 +102,8 @@ class MassProfile:
             or np.any(np.diff(self.mass_g)<=0) or np.any(np.diff(self.radius_cm)<=0)
             or np.any(self.luminosity_erg_s<0)
             or any(np.any(getattr(self,n)<=0) for n in ("pressure_cgs","temperature_k","density_cgs","opacity_cgs"))
-            or not np.array_equal(self.convective,self.nabla_rad>.4)
-            or not np.allclose(self.nabla,np.minimum(self.nabla_rad,.4),rtol=1e-12,atol=1e-15)):
+            or not np.array_equal(self.convective,self.nabla_rad>self.nabla_ad)
+            or not np.allclose(self.nabla,np.minimum(self.nabla_rad,self.nabla_ad),rtol=1e-12,atol=1e-15)):
             raise ValueError("invalid physical mass profile")
         for n in ("effective_temperature_k","max_rms_residual","boundary_residual"):
             nonnegative(getattr(self,n),n)
@@ -104,6 +112,18 @@ class MassProfile:
             nonnegative(self.tau,"tau")
         if not isinstance(self.solver_nodes,int) or self.solver_nodes<8:
             raise ValueError("invalid solver node count")
+    @property
+    def nabla_ad(self):
+        ar=np.asarray(adiabatic_gradient(self.pressure_cgs,self.temperature_k,self.eos))
+        ar.setflags(write=False)
+        return ar
+
+    @property
+    def specific_internal_energy_erg_g(self):
+        ar=np.asarray(specific_internal_energy(self.pressure_cgs,self.temperature_k,self.density_cgs,self.eos))
+        ar.setflags(write=False)
+        return ar
+
     @property
     def radius_surface_cm(self):
         return float(self.radius_cm[-1])
@@ -129,7 +149,7 @@ def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
                          opacity: Callable[[MassState],float],
                          heating: Callable[[MassState],float], *, mesh_points=64,
                          points=501, tolerance=1e-7, center_fraction=1e-3,
-                         max_nodes=10000, initial: MassProfile | None=None):
+                         max_nodes=10000, initial: MassProfile | None=None, eos="ideal_gas"):
     """Fixed mass regular-center BVP; radius and luminosity are outcomes.
 
     Use x=(m/M)^(1/3), z=r/(R0*x), h=L/(M*eps0*x^3), log P/P0,
@@ -147,6 +167,7 @@ def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
     tol=positive(tolerance,"tolerance")
     if not 1e-7<=x0<=.01 or not 1e-10<=tol<=.01:
         raise ValueError("center fraction or tolerance outside supported range")
+    validate_eos(eos)
     comp_at=_constant_or_callable(composition)
     M=boundary.mass_g
     d0,T0,e0=scales.density_cgs,scales.temperature_k,scales.heating_cgs
@@ -154,6 +175,8 @@ def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
     L0=M*e0
     mu0=positive(comp_at(0).mu,"mean molecular weight")
     P0=K_B_CGS*T0*d0/(M_U_CGS*mu0)
+    if eos=="gas_radiation":
+        P0+=A_RAD_CGS*T0**4/3
     grav=3*G_CGS*M*M/(4*math.pi*R0**4*P0)
     rad=3*P0*e0/(16*math.pi*A_RAD_CGS*C_CGS*G_CGS*T0**4)
     bp=math.log(boundary.pressure_cgs/P0)
@@ -166,8 +189,8 @@ def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
         m=float(M*x**3)
         c=comp_at(m)
         P,T=float(P0*p),float(T0*t)
-        rho=positive(P*M_U_CGS*positive(c.mu,"mean molecular weight")/(K_B_CGS*T),"density")
-        return MassState(float(R0*x*z),m,P,T,rho,c)
+        rho=gas_radiation_density(P,T,c,eos)
+        return MassState(float(R0*x*z),m,P,T,rho,c,eos)
 
     def fields(x,y):
         z,h,p,t=np.exp(y[0]),y[1],np.exp(y[2]),np.exp(y[3])
@@ -179,7 +202,8 @@ def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
         kap=np.array([positive(opacity(s),"opacity") for s in states])
         grad=rad*kap*p*h/t**4
         dlp=-grav*x/(z**4*p)
-        deriv=np.vstack(((1/(rho*z**3)-1)/x,3*(eps-h)/x,dlp,np.minimum(grad,.4)*dlp))
+        nad=adiabatic_gradient(P0*p,T0*t,eos)
+        deriv=np.vstack(((1/(rho*z**3)-1)/x,3*(eps-h)/x,dlp,np.minimum(grad,nad)*dlp))
         return deriv,states,eps,kap,grad
 
     def fun(x,y):
@@ -247,7 +271,8 @@ def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
         teff=(L[-1]/(4*math.pi*r[-1]**2*SIGMA_SB_CGS))**.25
         if grey and (teff<=0 or abs(t[-1]*T0/grey_temperature(teff,boundary.tau)-1)>tol):
             raise StructureError("grey boundary consistency failed")
-        return MassProfile(m,r,P0*p,T0*t,rho,L,eps,kap,nrad,np.minimum(nrad,.4),nrad>.4,
-                           float(teff),boundary.pressure_cgs,boundary.tau,rms,bcr,len(sol.x))
+        nad=adiabatic_gradient(P0*p,T0*t,eos)
+        return MassProfile(m,r,P0*p,T0*t,rho,L,eps,kap,nrad,np.minimum(nrad,nad),nrad>nad,
+                           float(teff),boundary.pressure_cgs,boundary.tau,rms,bcr,len(sol.x),eos)
     except (ValueError,OverflowError,FloatingPointError,ZeroDivisionError) as exc:
         raise StructureError(f"invalid fixed mass solve: {exc}") from exc
