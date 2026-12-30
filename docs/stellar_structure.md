@@ -92,20 +92,23 @@ astrophysical EOS or opacity validity range for arbitrary custom laws.
 ## Installed package API
 
 ```python
-from stel_evo.microphysics import Composition, ElectronScattering, ConstantHeating
+import math
+from stel_evo.microphysics import (
+    Composition, IdealGas, PowerLawOpacity, ConstantHeating, G_CGS, A_RAD_CGS, C_CGS,
+)
 from stel_evo.structure import Scales, FixedTemperatureBoundary, solve_structure
 
-# Prescribed, simplified test case, not a solar model.
+# Construct a reproducible manufactured case (not a real star).
 comp = Composition(0.70, 0.28, 0.02)
-boundary = FixedTemperatureBoundary(
-    radius_cm=2.988635352823e10, pressure_cgs=4.818778739e15,
-    temperature_k=6.816e6,
-)
-# For a reproducible constructed boundary use scripts/verify_structure.py.
-# Any independently supplied boundary may lack a solution or need new guesses.
+rho0, T0, epsilon0 = 1., 1e7, 1e4
+P0 = IdealGas(comp).pressure(rho0, T0)
+r0 = math.sqrt(6 * P0 / (4 * math.pi * G_CGS * rho0**2))
+m0 = 4 * math.pi * rho0 * r0**3
+kappa0 = 16 * math.pi * A_RAD_CGS * C_CGS * r0 * T0**4 / (3 * rho0 * m0 * epsilon0)
+boundary = FixedTemperatureBoundary(math.sqrt(3)*r0, P0/8, T0/math.sqrt(2))
 profile = solve_structure(
-    boundary, Scales(density_cgs=10., temperature_k=1e7, heating_cgs=100.),
-    comp, ElectronScattering(), ConstantHeating(100.),
+    boundary, Scales(rho0, T0, epsilon0), comp,
+    PowerLawOpacity(kappa0, rho0, T0, 0., -2.), ConstantHeating(epsilon0),
 )
 print(profile.matching)
 ```
@@ -171,3 +174,4 @@ normally uses realistic EOS/opacity, energy generation and surface
 boundary inputs, so these results cannot be compared as if they were the
 same model. Separate issue [#18](https://github.com/AllHailSeizure/stel-evo/issues/18)
 tracks the required pinned, equivalent cross-code comparison.
+
