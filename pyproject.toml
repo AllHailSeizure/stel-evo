@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE.md"]
-dependencies = []
+dependencies = ["numpy>=1.26", "scipy>=1.11"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "build", "twine", "packaging"]
@@ -22,4 +22,5 @@ where = ["src"]
 pythonpath = ["scripts"]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"
+
 
