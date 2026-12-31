@@ -66,9 +66,13 @@ def relative_vector(a,b,floor):
     return max(scaled_error(float(x),float(y),floor) for x,y in zip(a,b))
 
 
+def solve_hybr(residual,guess):
+    return root(residual,guess,method="hybr",options=dict(xtol=ROOT_TOL,eps=1e-10,maxfev=ROOT_CAP))
+
+
 class HydroHeat:
-    def __init__(self,driver,rho,temp,ab,n,method,steps,static):
-        self.s=FixedEntropy(driver,rho,temp,ab);self.n=n;self.method=method;self.steps=steps;self.dt=DURATION/steps;self.ab0=ab
+    def __init__(self,driver,rho,temp,ab,n,method,steps,static,nonlinear_solver=solve_hybr):
+        self.nonlinear_solver=nonlinear_solver;self.s=FixedEntropy(driver,rho,temp,ab);self.n=n;self.method=method;self.steps=steps;self.dt=DURATION/steps;self.ab0=ab
         self.static_calls=static['native_calls'];self.s.eos.cap=NATIVE_CAP-self.static_calls
         self.rho0=np.array(static['density_fraction'])*rho;self.temp0=np.array(static['temperature_fraction'])*temp
         self.z=np.log(self.rho0/rho);self.t=np.log(self.temp0/temp);self.ab=[ab]*n;self.points=[self.point(self.z[i],self.t[i],ab) for i in range(n)]
@@ -104,7 +108,7 @@ class HydroHeat:
         # Independent initial thermal/no-expansion guess, no previous solution
         # or source-reference trajectory used to adjust acceptance.
         guess=np.zeros((self.n,5));guess[:,1]=.5
-        sol=root(residual,guess.ravel(),method='hybr',options=dict(xtol=ROOT_TOL,eps=1e-10,maxfev=ROOT_CAP));self.max_root_calls=max(self.max_root_calls,sol.nfev)
+        sol=self.nonlinear_solver(residual,guess.ravel());self.max_root_calls=max(self.max_root_calls,sol.nfev)
         if not sol.success or np.max(abs(residual(sol.x)))>ENERGY_TOL:
             # Observational-only diagnostic. Use the residual already returned
             # by HYBR; do not evaluate/native-fetch/SOLVE the rejected state.
@@ -162,12 +166,12 @@ class HydroHeat:
         return dict(qualified=True,method=self.method,n=self.n,steps=self.steps,native_calls=self.static_calls+self.s.eos.calls,static_calls=self.static_calls,max_root_calls=self.max_root_calls,metrics=self.maxima,global_energy_error=final_energy_error,global_work_error=work_error,global_rest_relative=mass_release,endpoint_native_relative=max(native_error),endpoint_native_identity=identity,endpoint_rate_relative=max(rate_error),stats=stats,path=self.path,scales=dict(total_initial_energy=float(np.sum(self.e0))*self.cell_mass,gravity_scale=self.s.egrav,temperature=self.s.temp,density=self.s.rho))
 
 
-def run(driver,rho,temp,ab,method,n,steps):
+def run(driver,rho,temp,ab,method,n,steps,nonlinear_solver=solve_hybr):
     static=shell_control(driver,rho,temp,ab,n)
     if not static['qualified']:return dict(method=method,n=n,steps=steps,qualified=False,rejection='static seed failed',static=static)
     model=None
     try:
-        model=HydroHeat(driver,rho,temp,ab,n,method,steps,static)
+        model=HydroHeat(driver,rho,temp,ab,n,method,steps,static,nonlinear_solver)
         for _ in range(steps):model.step()
         return model.endpoint()
     except (RuntimeError,ValueError,FloatingPointError,OverflowError,subprocess.TimeoutExpired) as exc:
