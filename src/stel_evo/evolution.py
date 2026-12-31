@@ -115,6 +115,8 @@ def initialize(boundary,scales,abundances,opacity,*,shells=16,screening,
     """Find an equilibrated constant-composition burning state, if supported."""
     if not isinstance(abundances,Abundances) or not isinstance(shells,int) or isinstance(shells,bool) or shells<2:
         raise ValueError("initial isotope mix and >=2 shells required")
+    if abundances.spectators:
+        raise ValueError("spectator evolution requires shell/checkpoint support; local burn only")
     capture_sha=_capture_source(be7_capture)
     edges=np.linspace(0,boundary.mass_g,shells+1)
     edges[-1]=boundary.mass_g

@@ -23,8 +23,11 @@ def unsupported_inventory(abundances):
     """Positive baryonic mass fractions of species missing from this EOS."""
     if not isinstance(abundances,Abundances):
         raise TypeError("Abundances required")
-    return {name:x for name,z,x in zip(SPECIES,Z,abundances.X)
-            if int(z) not in CHARGES and x>0}
+    missing={name:x for name,z,x in zip(SPECIES,Z,abundances.X)
+             if int(z) not in CHARGES and x>0}
+    missing.update({sp.name:sp.X for sp in abundances.spectators
+                    if sp.Z not in CHARGES and sp.X>0})
+    return missing
 
 
 @dataclass(frozen=True)
@@ -46,10 +49,13 @@ class FrozenFreeEosMixture:
         if missing:
             raise ValueError("FreeEOS lacks network elements: "+", ".join(missing))
         y=self.abundances.Y
-        factor=math.fsum(float(a*b) for a,b in zip(y,ATOMIC_MASS_U))
+        spectators=self.abundances.spectators
+        factor=math.fsum([float(a*b) for a,b in zip(y,ATOMIC_MASS_U)]
+                         +[sp.Y*(sp.A+sp.mass_excess_mev/AMU_MEV) for sp in spectators])
         if not math.isfinite(factor) or factor<=0:
             raise ValueError("invalid atomic mass correction")
-        eps=tuple(math.fsum(float(v) for z,v in zip(Z,y) if int(z)==charge)/factor
+        eps=tuple(math.fsum([float(v) for z,v in zip(Z,y) if int(z)==charge]
+                            +[sp.Y for sp in spectators if sp.Z==charge])/factor
                   for charge in CHARGES)
         object.__setattr__(self,"atomic_mass_factor",factor)
         object.__setattr__(self,"eps",eps)

@@ -12,7 +12,7 @@ import math
 import numpy as np
 from scipy.integrate import solve_ivp
 
-from .microphysics import K_B_CGS, M_U_CGS
+from .microphysics import C_CGS, K_B_CGS, M_U_CGS
 from .be7_capture import Be7CaptureTable
 
 _DATA = json.loads(files("stel_evo").joinpath("hydrogen_rates.json").read_text(encoding="utf-8"))
@@ -61,35 +61,95 @@ class BurningError(RuntimeError):
     """An unsupported state or failed numerical step; no fallback."""
 
 
+# Element identifiers are used only to validate explicit caller declarations.
+_ELEMENT_SYMBOLS = ("h he li be b c n o f ne na mg al si p s cl ar k ca sc ti v cr mn fe co ni cu zn ga ge as se br kr rb sr y zr nb mo tc ru rh pd ag cd in sn sb te i xe cs ba la ce pr nd pm sm eu gd tb dy ho er tm yb lu hf ta w re os ir pt au hg tl pb bi po at rn fr ra ac th pa u np pu am cm bk cf es fm md no lr rf db sg bh hs mt ds rg cn nh fl mc lv ts og").split()
+_ACTIVE_NUCLIDES = frozenset((int(a), int(z)) for a, z in zip(A, Z))
+
+
 @dataclass(frozen=True)
-class Abundances:
-    """Immutable baryonic mass fractions in documented SPECIES order."""
-    X: tuple[float, ...]
+class SpectatorIsotope:
+    """Explicit fixed baryonic reservoir outside the candidate reaction graph.
+
+    Declaring a spectator does not certify that its omitted reactions are
+    negligible. Mass excess is the neutral atomic value in MeV; provenance is
+    caller supplied. No automatic element lumping or abundance inference.
+    """
+    name: str
+    A: int
+    Z: int
+    mass_excess_mev: float
+    X: float
+    provenance: str
 
     def __post_init__(self):
-        values = np.asarray(self.X, dtype=float)
-        if (values.shape != A.shape or not np.all(np.isfinite(values)) or np.any(values < 0)
-                or abs(math.fsum(values) - 1.0) > 1e-10):
-            raise ValueError("mass fractions must be finite, nonnegative and sum to one")
-        object.__setattr__(self, "X", tuple(float(x) for x in values))
-
-    @classmethod
-    def from_mass_fractions(cls, values):
-        if set(values) - set(SPECIES):
-            raise ValueError("unknown isotope")
-        return cls(tuple(values.get(n, 0.) for n in SPECIES))
+        if (type(self.A) is not int or type(self.Z) is not int
+                or not 1 <= self.Z <= min(self.A, len(_ELEMENT_SYMBOLS))
+                or not isinstance(self.name, str)
+                or self.name != f"{_ELEMENT_SYMBOLS[self.Z-1]}{self.A}"
+                or (self.A, self.Z) in _ACTIVE_NUCLIDES
+                or isinstance(self.X, bool) or not math.isfinite(self.X) or self.X < 0
+                or isinstance(self.mass_excess_mev, bool)
+                or not math.isfinite(self.mass_excess_mev)
+                or self.A+self.mass_excess_mev/(M_U_CGS*C_CGS**2/1.602176634e-6) <= 0
+                or not isinstance(self.provenance, str) or not self.provenance.strip()):
+            raise ValueError("invalid or reactive spectator isotope declaration")
+        object.__setattr__(self,"X",float(self.X))
+        object.__setattr__(self,"mass_excess_mev",float(self.mass_excess_mev))
 
     @property
     def Y(self):
+        return self.X/self.A
+
+
+@dataclass(frozen=True)
+class Abundances:
+    """Baryonic fractions: active SPECIES order plus explicit spectators."""
+    X: tuple[float, ...]
+    spectators: tuple[SpectatorIsotope, ...] = ()
+
+    def __post_init__(self):
+        values = np.asarray(self.X, dtype=float)
+        spectators = tuple(self.spectators)
+        if (any(not isinstance(sp, SpectatorIsotope) for sp in spectators)
+                or len({sp.name for sp in spectators}) != len(spectators)):
+            raise ValueError("unique explicit spectator isotopes required")
+        if (values.shape != A.shape or not np.all(np.isfinite(values)) or np.any(values < 0)
+                or abs(math.fsum((*values, *(sp.X for sp in spectators))) - 1.0) > 1e-10):
+            raise ValueError("active and spectator mass fractions must be finite, nonnegative and sum to one")
+        object.__setattr__(self, "X", tuple(float(x) for x in values))
+        object.__setattr__(self, "spectators", spectators)
+
+    @classmethod
+    def from_mass_fractions(cls, values, *, spectators=()):
+        if set(values) - set(SPECIES):
+            raise ValueError("unknown isotope")
+        return cls(tuple(values.get(n, 0.) for n in SPECIES), spectators)
+
+    @property
+    def Y(self):
+        """Active network molar abundances only, per baryonic gram."""
         return np.asarray(self.X) / A
 
     @property
+    def spectator_baryon_fraction(self):
+        return math.fsum(sp.X for sp in self.spectators)
+
+    @property
+    def spectator_electron_fraction(self):
+        return math.fsum(sp.Z*sp.Y for sp in self.spectators)
+
+    @property
+    def spectator_debye_moment(self):
+        return math.fsum((sp.Z+sp.Z**2)*sp.Y for sp in self.spectators)
+
+    @property
     def electron_fraction(self):
-        return float(Z @ self.Y)
+        return float(Z @ self.Y)+self.spectator_electron_fraction
 
     @property
     def mu(self):
-        return 1. / float((Z + 1.) @ self.Y)
+        return 1. / (float((Z + 1.) @ self.Y)
+                     +math.fsum((sp.Z+1)*sp.Y for sp in self.spectators))
 
 
 def _temperature(t):
@@ -113,10 +173,10 @@ def coefficients(temperature_k):
     return np.array([np.exp(c @ features).sum() for c in _COEFF])
 
 
-def _weak_screen(rho, t, y, reachable=None):
+def _weak_screen(rho, t, y, reachable=None, spectator_debye=0.):
     # Classical inverse Debye radius squared: 4 pi e^2/(kT)*(n_e+sum Z_i² n_i).
     inverse_debye = math.sqrt(4*math.pi*E_ESU**2*rho / (M_U_CGS*K_B_CGS*t) *
-                              float((Z + Z*Z) @ y))
+                              (float((Z + Z*Z) @ y)+spectator_debye))
     h = _PAIR_CHARGE * E_ESU**2 * inverse_debye / (K_B_CGS*t)
     # Require weak pair coupling for active channels only. Trial Newton
     # iterates may have slightly negative trace abundances.
@@ -128,10 +188,11 @@ def _weak_screen(rho, t, y, reachable=None):
     return np.exp(h)
 
 
-def _flux(rate, rho, t, y, screen, reachable=None, be7_capture=None):
+def _flux(rate, rho, t, y, screen, reachable=None, be7_capture=None, *,
+          spectator_ye=0., spectator_debye=0.):
     lam = rate * rho**_DENS_POWER / _SYMMETRY
     # Reaclib electron capture has an extra rho*Ye (already in density power).
-    ye=float(Z @ y)
+    ye=float(Z @ y)+spectator_ye
     lam = np.where(CAPTURE, lam * ye, lam)
     # This externally supplied total probability is per Be7 nucleus; unlike
     # the REACLIB coefficient it already incorporates rho*Ye and the plasma
@@ -139,7 +200,7 @@ def _flux(rate, rho, t, y, screen, reachable=None, be7_capture=None):
     if be7_capture is not None and (reachable is None or reachable[_BE7_EC]):
         lam[_BE7_EC]=be7_capture.rate(rho*ye,t)
     if screen == "weak_debye":
-        lam *= _weak_screen(rho,t,y,reachable)
+        lam *= _weak_screen(rho,t,y,reachable,spectator_debye)
     if reachable is not None:
         lam = np.where(reachable,lam,0.)
     return lam * np.prod(y[None,:] ** _R, axis=1)
@@ -177,7 +238,9 @@ def evaluate(density_cgs, temperature_k, abundances, *, screening, be7_capture=N
     _screening(screening)
     rho, t, y = _density(density_cgs), _temperature(temperature_k), abundances.Y
     capture_sha=_capture_source(be7_capture)
-    flux = _flux(coefficients(t),rho,t,y,screening,be7_capture=be7_capture)
+    flux = _flux(coefficients(t),rho,t,y,screening,be7_capture=be7_capture,
+                 spectator_ye=abundances.spectator_electron_fraction,
+                 spectator_debye=abundances.spectator_debye_moment)
     rhs = _S @ flux
     heat = flux*(Q_MEV-NU_MEV)*MEV_PER_MOL
     if np.any(~np.isfinite(flux)) or np.any(flux < 0) or np.any(~np.isfinite(rhs)) or np.any(~np.isfinite(heat)):
@@ -185,9 +248,10 @@ def evaluate(density_cgs, temperature_k, abundances, *, screening, be7_capture=N
     pp, cno = float(math.fsum(heat[PP])), float(math.fsum(heat[~PP]))
     return ReactionState(flux,rhs,float(flux @ Q_MEV*MEV_PER_MOL),
                          float(flux @ NU_MEV*MEV_PER_MOL),pp+cno,pp,cno,screening,
-                         provenance=("candidate-reaclib-20250330-ame2020; thermal neutrinos unsupported"
-                                     if capture_sha is None else
-                                     "candidate-reaclib-20250330-ame2020 with Vescovi2019 Be7 table; thermal neutrinos unsupported"),
+                         provenance=("candidate-reaclib-20250330-ame2020"
+                                     + (" with Vescovi2019 Be7 table" if capture_sha else "")
+                                     + ("; fixed spectator reservoir, omitted reactions unvalidated" if abundances.spectators else "")
+                                     + "; thermal neutrinos unsupported"),
                          be7_capture_sha256=capture_sha)
 
 
@@ -247,9 +311,13 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
     initial=np.r_[y0,np.zeros(len(REACTIONS))]
     rates=coefficients(t)
     reachable=_reachable_reactions(y0)
+    spectator_ye=abundances.spectator_electron_fraction
+    spectator_debye=abundances.spectator_debye_moment
+    spectator_baryons=abundances.spectator_baryon_fraction
 
     def rhs(_, state):
-        f=_flux(rates,rho,t,state[:len(A)],screening,reachable,be7_capture)
+        f=_flux(rates,rho,t,state[:len(A)],screening,reachable,be7_capture,
+                spectator_ye=spectator_ye,spectator_debye=spectator_debye)
         return np.r_[_S @ f,f]
 
     for attempt in range(max_retries+1):
@@ -261,7 +329,7 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
         except (ValueError, FloatingPointError, OverflowError) as exc:
             raise BurningError("invalid trial integration") from exc
         y, extent=result.y[:len(A)],result.y[len(A):]
-        drift=float(np.max(np.abs(A @ y - 1.)))
+        drift=float(np.max(np.abs(A @ y + spectator_baryons - 1.)))
         if (not result.success or result.t[-1] != duration or not np.all(np.isfinite(result.y))
                 or np.any(y<0) or np.any(extent<0) or drift>1e-10):
             continue
@@ -277,7 +345,7 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
         # major species; report it without silently replacing the gross ledger.
         if gross>1e9 and residual>1e-5:
             continue
-        return BurnStep(Abundances(tuple(end*A)),duration,ext,gross,nu,gross-nu,pp,cno,
+        return BurnStep(Abundances(tuple(end*A),abundances.spectators),duration,ext,gross,nu,gross-nu,pp,cno,
                         drift,residual,len(result.t)-1,attempt+1,capture_sha)
     raise BurningError("no admissible burn step after retries")
 
