@@ -35,7 +35,7 @@ routing or screening, and does not close #13, #14, #16, #17 or #18.
   identifies historical pp/pep REACLIB handles as CF88
   ([Caughlan and Fowler, 1988](https://doi.org/10.1016/0092-640X(88)90009-5));
   source `rates/private/raw_rates.f90`, SHA256
-  `5bf45a46436eb4b61f8c8e5ad5fe7f930e50898ff5d53d2` describes the predefined
+  `5bf45a46436eb4d83f721e364ee37a4b61f8c8e5ad5fe7f930e50898ff5d53d2` describes the predefined
   raw-rate choices, including NACRE pp and N14p, CF88-type pep.
   Evaluate the historical numerical parameterizations identified there,
   without incorporating MESA source code or claiming direct authentication
