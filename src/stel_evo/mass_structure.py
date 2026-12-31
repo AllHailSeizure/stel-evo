@@ -1,7 +1,8 @@
 """Fixed baryonic mass hydrostatic reference, separate from M2 radius BVP.
 
-Fully ionized ideal gas or ideal gas plus thermal radiation EOS; efficient Schwarzschild transport. Pressure
-and temperature (or grey tau) are specified at a finite matching surface.
+Fully ionized ideal gas, gas plus thermal radiation, or opt-in bounded
+research gas-only Fermi EOS; efficient Schwarzschild transport. Pressure and
+temperature (or grey tau) are specified at a finite matching surface.
 This is not a calibrated stellar atmosphere or realistic stellar model.
 """
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from .microphysics import (A_RAD_CGS, C_CGS, G_CGS, K_B_CGS, M_U_CGS,
 from .structure import Scales, StructureError, grey_temperature
 from .hydrogen import Abundances
 from .stellar_eos import validate_eos, gas_radiation_density, adiabatic_gradient, specific_internal_energy
+from .fully_ionized_reference import evaluate_hot_fermi
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,10 @@ class MassProfile:
 
     def __post_init__(self):
         validate_eos(self.eos)
+        if self.eos=="research_fermi_gas" and (np.any(np.asarray(self.temperature_k)<5e6) or
+                np.any(np.asarray(self.temperature_k)>4e7) or np.any(np.asarray(self.density_cgs)<1.) or
+                np.any(np.asarray(self.density_cgs)>200.)):
+            raise ValueError("research Fermi profile outside hot EOS domain")
         names=("mass_g","radius_cm","pressure_cgs","temperature_k","density_cgs",
                "luminosity_erg_s","net_heating_erg_g_s","opacity_cgs","nabla_rad","nabla","convective")
         size=len(self.mass_g)
@@ -177,6 +183,8 @@ def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
     P0=K_B_CGS*T0*d0/(M_U_CGS*mu0)
     if eos=="gas_radiation":
         P0+=A_RAD_CGS*T0**4/3
+    elif eos=="research_fermi_gas":
+        P0=evaluate_hot_fermi(d0,T0,comp_at(0),radiation=False).pressure_cgs
     grav=3*G_CGS*M*M/(4*math.pi*R0**4*P0)
     rad=3*P0*e0/(16*math.pi*A_RAD_CGS*C_CGS*G_CGS*T0**4)
     bp=math.log(boundary.pressure_cgs/P0)
