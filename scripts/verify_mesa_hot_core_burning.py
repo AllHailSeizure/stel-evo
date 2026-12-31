@@ -163,6 +163,10 @@ def linear_balance(y,l,reactions):
     return dict(zip(TRACE,np.linalg.solve(A,-b)))
 
 
+def scalar(x):
+    if isinstance(x,np.generic):return x.item()
+    raise TypeError(f'unsupported report value: {type(x).__name__}')
+
 def relative(a,b,floor):return abs(a-b)/max(abs(b),floor)
 def close_max(x,y,floor):return max(relative(a,b,floor) for a,b in zip(x,y))
 
@@ -281,8 +285,8 @@ def run(profile,definition,rate,massfile,h5,report):
         if not all(a['zone']==b['zone'] for a,b in pairs):raise ValueError('allocation pairing mismatch')
         summary[route]['allocation_sensitivity']=[dict(zone=a['zone'],heat_relative=relative(a['heat'],b['heat'],1e-20),qualified=relative(a['heat'],b['heat'],1e-20)<=.01) for a,b in pairs]
     result=dict(scope='conditional frozen trace steady-state diagnostics only; old category energy partition and actual historical omitted isotopes unknown',profile_sha256=PROFILE_SHA,category_source_sha256=DEFINITION_SHA,rates_sha256=RATE_SHA,manifest_sha256=MANIFEST_SHA,masses_sha256=MASS_SHA,s13_sha256=H5_SHA,zone_sha256=ZONE_SHA,age_seconds=age,inventory=scope,summary=summary,results=results)
-    Path(report).write_text(json.dumps(result,indent=2,sort_keys=True,allow_nan=False)+'\n')
-    print(json.dumps(dict(summary=summary,admitted=len(scope['admitted_zones']),excluded_heat_fraction=scope['archive_excluded_heat_fraction']),indent=2))
+    Path(report).write_text(json.dumps(result,indent=2,sort_keys=True,allow_nan=False,default=scalar)+'\n')
+    print(json.dumps(dict(summary=summary,admitted=len(scope['admitted_zones']),excluded_heat_fraction=scope['archive_excluded_heat_fraction']),indent=2,default=scalar))
 
 
 if __name__=='__main__':

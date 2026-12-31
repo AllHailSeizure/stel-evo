@@ -25,3 +25,22 @@ def test_affine_trace_matrix_independent_chain():
     assert v['d']==pytest.approx(.25)
     assert all(v[s]==0 for s in TRACE[1:])
     assert relative(0,0,1e-40)==0
+
+def test_evaluated_synthetic_report_serializes_numpy_gates():
+    # Use a manufactured H/He reservoir with zero CNO parent fractions,
+    # not actual archived data, to exercise the evaluated branch.
+    from decimal import Decimal
+    from importlib.resources import files
+    import json
+    from verify_mesa_hot_core_burning import one_state,rates_decimal,scalar
+    data=json.loads(files('stel_evo').joinpath('hydrogen_rates.json').read_text())
+    n={a['name']:(a['A'],a['Z']) for a in data['isotopes']}
+    n.update(ne20=(20,10),mg24=(24,12))
+    m={(a['A'],a['Z']):Decimal(str(a['atomic_mass_excess_mev'])) for a in data['isotopes']}
+    m[(20,10)]=m[(24,12)]=Decimal(0)
+    parent=dict.fromkeys(PARENTS,0.);parent.update(p=.7,he4=.28,ne20=.01,mg24=.01)
+    coeff={r['id']:[(s['label'],tuple(Decimal(str(v)) for v in s['a'])) for s in r['sets']] for r in data['reactions']}
+    rates=rates_decimal(coeff,15e6)
+    out=one_state(parent,100.,15e6,1e17,data['reactions'],n,m,rates,'bare','proportional',None,None)
+    assert 'gates' in out
+    assert json.loads(json.dumps(out,default=scalar,allow_nan=False))['gates']==out['gates']
