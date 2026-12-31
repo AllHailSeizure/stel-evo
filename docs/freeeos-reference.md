@@ -118,8 +118,9 @@ X=.8, rho=.0099999998, T=1 MK. Upstream `free_eos.f` explicitly turns off
 molecular hydrogen and molecular ions at ln(T)≥ln(1e6). A dedicated
 refinement across this switch has central relative Cv discrepancies
 1.06e-5, 1.0406e-4, .0010402, .010401, .10401, 1.04011 for h=1e-3
-through 1e-8. Same-side first differences converge instead: at h=1e-7,
-lower/upper errors are -1.59e-7/+1.48e-7. A small jump is the likely
+through 1e-8. Same-side first differences converge instead: using exact sampled physical-temperature intervals,
+at h=1e-6 lower/upper errors are -1.99e-9/+3.30e-9 (roundoff
+limits further refinement). A small jump is the likely
 cause: the energy jump estimated by removing the local linear term
 is approximately 4.55e6 erg/g (about 1.98e-8 of the local energy),
 and pressure jump approximately 1.58e4 dyn/cm² (about 1.1e-8
@@ -149,7 +150,7 @@ python scripts/verify_freeeos_reference.py /path/to/EOS5_data_02z \
 ```
 
 Report SHA-256 for the run described here:
-`916384af17872399470e021a460aa54a4ba8d89f45dc841b939e4ddd87b22d5d`.
+`f1dc828f4bb65b51f04b30c02064e196505fa7859ab24bcc9c2b254345247e9c`.
 The raw OPAL member is the authenticated MESA 26.4.1 source
 `3e4611f1482d97745ca19616c2be96bc940ab84e873fbb8eb96973e4e21c3eac`.
 
