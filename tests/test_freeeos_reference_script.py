@@ -52,3 +52,9 @@ def test_photon_controls_use_state_scale():
                cv=gas["cv"]+4*ref.A_RAD*t**3/r,
                entropy=gas["entropy"]+4*ref.A_RAD*t**3/(3*r))
     assert max(ref.radiation_control(gas,total,r,t).values())<1e-15
+
+
+def test_same_side_cv_secant_uses_actual_temperature_intervals():
+    t,cv,h=1e6,3e8,1e-4
+    mm,m,p,pp=[dict(energy=cv*t*math.exp(d*h),cv=cv) for d in (-2,-1,1,2)]
+    assert ref.same_side_cv_errors(t,h,mm,m,p,pp)==pytest.approx((0.,0.),abs=3e-12)
