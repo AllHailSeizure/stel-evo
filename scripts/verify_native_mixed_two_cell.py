@@ -169,18 +169,34 @@ def pure_analytic_control(zone,sol,accepted):
     return dict(molar_relative=max_y,molar_abs=max_abs,enthalpy_exchange_relative=max_h,analytic_native_inversion_relative=inv)
 
 
-def solve_control(driver,rho,temp,base,burn,method,step):
-    eos=MeasuredNativeEOS(driver);zone=None;sol=None;stage='initial_setup';stage_calls={}
+def solve_control(driver,rho,temp,base,burn,method,step,*,jacobian_factory=None):
+    eos=MeasuredNativeEOS(driver);zone=None;sol=None;explicit_jacobian=None;accepted=None;end=None;metrics=None;monotonic=None;stage='initial_setup';stage_calls={}
     def mark(name):
         nonlocal stage
         stage_calls[stage]=eos.calls;stage=name
     def diagnostic():
         out=dict(stage=stage,stage_cumulative_native_calls={**stage_calls,stage:eos.calls},point_requests=eos.point_requests,exact_cache_hits=eos.exact_cache_hits)
         if zone is not None:out.update(initial_Pext=zone.p_ext,rhs_calls=zone.rhs_calls,maximum_rhs_trial_tau=zone.maximum_rhs_trial_tau,inversion_requests=zone.inversion_requests)
+        if explicit_jacobian is not None:
+            out['supplied_jacobian']=explicit_jacobian.diagnostics()
+            if stage!='complete' and accepted is not None and end is not None and metrics is not None:
+                # Observational partial evidence only: never mark subsequent
+                # independent quadrature/endpoint controls as completed.
+                out['partial_accepted_state_audit']=dict(accepted_steps=len(accepted)-1,accepted_max=metrics,accepted_extents_monotonic=monotonic,
+                    final_density=end['rho'].tolist(),final_temperature=end['temp'].tolist(),final_enthalpy=end['h'].tolist(),final_molar=end['y'].tolist(),
+                    molar_change=(end['y']-zone.y0).tolist(),extents=end['ext'].tolist(),gross=end['gross'].tolist(),candidate_neutrino=end['nu'].tolist(),heat=end['heat'].tolist(),
+                    neutral_energy_change=end['dE'].tolist(),work=end['work'].tolist(),enthalpy_change=end['dH'].tolist(),global_neutral_mass_release=end['rest'],
+                    independent_quadrature_endpoint_qualified=False)
         if sol is not None:out.update(accepted_last_tau=float(sol.t[-1]),maximum_accepted_tau_step=float(max(np.diff(sol.t),default=0.)),accepted_step_history_sha256=sha256(np.asarray(sol.t,dtype='<f8').tobytes()).hexdigest())
         return out
     try:
-        zone=TwoCell(rho,temp,base,eos);mark('ode_integration');sol=solve_ivp(lambda t,s:zone.rhs(t,s,burn),(0.,1.),np.zeros(14),method=method,rtol=RTOL,atol=ATOL,max_step=step,dense_output=True)
+        zone=TwoCell(rho,temp,base,eos);mark('ode_integration')
+        # Baseline default adds no solver option and remains exactly the old
+        # failed method control. Separate explicit research callbacks opt in.
+        extra={}
+        if jacobian_factory is not None:
+            explicit_jacobian=jacobian_factory(zone,burn);extra['jac']=explicit_jacobian
+        sol=solve_ivp(lambda t,s:zone.rhs(t,s,burn),(0.,1.),np.zeros(14),method=method,rtol=RTOL,atol=ATOL,max_step=step,dense_output=True,**extra)
         if not sol.success or sol.t[-1]!=1.:return dict(burn=burn,method=method,max_step=step,completed=False,qualified=False,message=sol.message,last_fraction=float(sol.t[-1]),native_calls=eos.calls,diagnostic=diagnostic())
         mark('accepted_state_audit');accepted=[zone.ledger(s,burn) for s in sol.y.T];end=accepted[-1];metrics=global_error_metrics(accepted);ext=end['ext'];all_ext=np.asarray([q['ext'] for q in accepted]);monotonic=not bool(np.any(np.diff(all_ext,axis=0)<0))
         mark('quadrature65');qa=zone.quadrature(sol,QUAD_COUNTS[0],burn);mark('quadrature129');qb=zone.quadrature(sol,QUAD_COUNTS[1],burn);ledger=independent_cell_ledgers(zone,end,qb);mark('independent_endpoint');audit=endpoint_control(zone,end);mark('pure_analytic');pure=None if burn else pure_analytic_control(zone,sol,accepted);mark('complete')
