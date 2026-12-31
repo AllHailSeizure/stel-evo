@@ -81,6 +81,14 @@ def fd_control(driver,rho,t,eps,q,h):
                 chi_t_abs=abs(math.log(tp["pressure"]/tm["pressure"])/(2*h)-q["chi_t"]))
 
 
+def same_side_cv_errors(t,h,mm,m,p,pp):
+    """One-sided secants in physical T at each side's sampled Cv."""
+    below=t*math.exp(-2*h)*math.expm1(h)
+    above=t*math.exp(h)*math.expm1(h)
+    return ((m["energy"]-mm["energy"])/(below*m["cv"])-1,
+            (pp["energy"]-p["energy"])/(above*p["cv"])-1)
+
+
 def summary(rows):
     return {k:np.quantile([r[k] for r in rows],[.5,.95,.99,1.]).tolist() for k in rows[0]} if rows else {}
 
@@ -152,9 +160,9 @@ def audit(opal,archive,driver):
     q=evaluate(driver,rho,t,eps)
     for h in (1e-3,1e-4,1e-5,1e-6,1e-7,1e-8):
         mm,m,p,pp=[evaluate(driver,rho,t*math.exp(d*h),eps) for d in (-2,-1,1,2)]
+        lower_cv_rel,upper_cv_rel=same_side_cv_errors(t,h,mm,m,p,pp)
         switch.append(dict(h=h,central_cv_rel=(p["energy"]-m["energy"])/(2*h*t*q["cv"])-1,
-                           lower_cv_rel=(m["energy"]-mm["energy"])/(h*t*m["cv"])-1,
-                           upper_cv_rel=(pp["energy"]-p["energy"])/(h*t*p["cv"])-1,
+                           lower_cv_rel=lower_cv_rel,upper_cv_rel=upper_cv_rel,
                            energy_difference=p["energy"]-m["energy"],
                            energy_jump_estimate=p["energy"]-m["energy"]-2*h*t*q["cv"],
                            pressure_difference=p["pressure"]-m["pressure"],
