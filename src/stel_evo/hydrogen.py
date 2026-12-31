@@ -358,8 +358,8 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
     raise BurningError("no admissible burn step after retries")
 
 
-def mix_shells(mass_edges_g, mass_fractions, convective):
-    """Instantaneous Schwarzschild mixing of contiguous flagged mass shells."""
+def mix_shells(mass_edges_g, mass_fractions, convective, *, uniform_spectators=()):
+    """Instantaneous Schwarzschild mixing; uniform spectators are invariant."""
     edges=np.asarray(mass_edges_g,dtype=float)
     x=np.asarray(mass_fractions,dtype=float)
     mask=np.asarray(convective)
@@ -367,8 +367,9 @@ def mix_shells(mass_edges_g, mass_fractions, convective):
         or np.any(np.diff(edges)<=0) or x.shape!=(len(edges)-1,len(A))
         or mask.shape!=(len(x),) or mask.dtype!=np.bool_):
         raise ValueError("invalid Lagrangian shell grid or convective mask")
+    uniform_spectators=tuple(uniform_spectators)
     for row in x:
-        Abundances(tuple(row))
+        Abundances(tuple(row),uniform_spectators)
     out=x.copy()
     dm=np.diff(edges)
     i=0
@@ -384,8 +385,8 @@ def mix_shells(mass_edges_g, mass_fractions, convective):
     return out
 
 
-def remap_shells(old_edges_g, mass_fractions, new_edges_g):
-    """Conservative piecewise-constant mass-coordinate remapping."""
+def remap_shells(old_edges_g, mass_fractions, new_edges_g, *, uniform_spectators=()):
+    """Conservative remapping; uniform spectators are invariant."""
     old=np.asarray(old_edges_g,dtype=float)
     new=np.asarray(new_edges_g,dtype=float)
     x=np.asarray(mass_fractions,dtype=float)
@@ -395,8 +396,9 @@ def remap_shells(old_edges_g, mass_fractions, new_edges_g):
         or np.any(np.diff(old)<=0) or np.any(np.diff(new)<=0)
         or x.shape!=(len(old)-1,len(A))):
         raise ValueError("invalid or incompatible mass grids")
+    uniform_spectators=tuple(uniform_spectators)
     for row in x:
-        Abundances(tuple(row))
+        Abundances(tuple(row),uniform_spectators)
     out=np.empty((len(new)-1,len(A)))
     for i,(lo,hi) in enumerate(zip(new[:-1],new[1:])):
         overlap=np.maximum(0,np.minimum(old[1:],hi)-np.maximum(old[:-1],lo))

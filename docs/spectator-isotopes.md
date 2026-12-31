@@ -19,10 +19,10 @@ The frozen FreeEOS mapping includes explicitly supported spectator elements
 in its atomic reference mass factor and element number abundances. Positive
 unsupported spectators are rejected, even at trace abundance. MESA isotope
 fractions are baryonic: this FreeEOS-specific conversion must not be applied
-to MESA. The current coupled-evolution state remains active-only:
-`initialize` explicitly rejects spectators until shell mixing, remapping,
-checkpoint serialization and independent evolving-composition energy
-controls are implemented. No existing burning, opacity or EOS domain is
+to MESA. The default coupled-evolution route still rejects spectators. The separate
+opt-in uniform-reservoir experiment (see [reduced track control](uniform-spectator-track.md))
+adds fixed-composition shell/mixing/remap and checkpoint support with a matched
+independent reduced track. No existing burning, opacity or EOS domain is
 broadened.
 
 Tests use a manufactured mixture (X_H=.70, X_He=.27, X_C=.003, X_N=.001,
