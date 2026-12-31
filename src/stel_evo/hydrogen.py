@@ -14,6 +14,7 @@ from scipy.integrate import solve_ivp
 
 from .microphysics import C_CGS, K_B_CGS, M_U_CGS
 from .be7_capture import Be7CaptureTable
+from .luna_carbon_rates import LunaCarbonRates
 
 _DATA = json.loads(files("stel_evo").joinpath("hydrogen_rates.json").read_text(encoding="utf-8"))
 SPECIES = tuple(x["name"] for x in _DATA["isotopes"])
@@ -174,11 +175,16 @@ def _density(rho):
     return rho
 
 
-def coefficients(temperature_k):
-    """Bare Reaclib rates before abundance/symmetry/density factors."""
+def coefficients(temperature_k, *, luna_carbon=None):
+    """Bare rates; explicit LunaCarbonRates replaces only two carbon captures."""
     t9 = _temperature(temperature_k) * 1e-9
     features = np.array([1, 1/t9, t9**(-1/3), t9**(1/3), t9, t9**(5/3), math.log(t9)])
-    return np.array([np.exp(c @ features).sum() for c in _COEFF])
+    result=np.array([np.exp(c @ features).sum() for c in _COEFF])
+    if luna_carbon is not None:
+        if not isinstance(luna_carbon,LunaCarbonRates):raise TypeError("explicit authenticated LunaCarbonRates required")
+        c12,c13=luna_carbon.coefficients(temperature_k)
+        result[REACTIONS.index("c12p")]=c12;result[REACTIONS.index("c13p")]=c13
+    return result
 
 
 def _weak_screen(rho, t, y, reachable=None, spectator_debye=0.):
@@ -227,6 +233,8 @@ class ReactionState:
     thermal_neutrino_erg_g_s: float | None = None
     provenance: str = "candidate-reaclib-20250330-ame2020; thermal neutrinos unsupported"
     be7_capture_sha256: str | None = None
+    luna_carbon_sha256: str | None = None
+    luna_carbon_bands: tuple[str,str] | None = None
 
 
 def _screening(screen):
@@ -240,13 +248,25 @@ def _capture_source(be7_capture):
     return None if be7_capture is None else be7_capture.sha256
 
 
-def evaluate(density_cgs, temperature_k, abundances, *, screening, be7_capture=None):
+def _carbon_selection(luna_carbon,screening,be7_capture):
+    if luna_carbon is None:return None,None
+    if not isinstance(luna_carbon,LunaCarbonRates):raise TypeError("explicit authenticated LunaCarbonRates required")
+    # Research contrast only: do not confound this isolated bare-source
+    # comparison with a different screening or electron-capture convention.
+    if screening!="none" or be7_capture is not None:
+        raise ValueError("LUNA carbon research mode requires bare frozen weak rates and screening='none'")
+    return luna_carbon.sha256,luna_carbon.bands
+
+
+def evaluate(density_cgs, temperature_k, abundances, *, screening, be7_capture=None, luna_carbon=None):
     if not isinstance(abundances, Abundances):
         raise TypeError("abundances must be Abundances")
     _screening(screening)
     rho, t, y = _density(density_cgs), _temperature(temperature_k), abundances.Y
     capture_sha=_capture_source(be7_capture)
-    flux = _flux(coefficients(t),rho,t,y,screening,be7_capture=be7_capture,
+    carbon_sha,carbon_bands=_carbon_selection(luna_carbon,screening,be7_capture)
+    rates=coefficients(t) if luna_carbon is None else coefficients(t,luna_carbon=luna_carbon)
+    flux = _flux(rates,rho,t,y,screening,be7_capture=be7_capture,
                  spectator_ye=abundances.spectator_electron_fraction,
                  spectator_debye=abundances.spectator_debye_moment)
     rhs = _S @ flux
@@ -258,9 +278,10 @@ def evaluate(density_cgs, temperature_k, abundances, *, screening, be7_capture=N
                          float(flux @ NU_MEV*MEV_PER_MOL),pp+cno,pp,cno,screening,
                          provenance=("candidate-reaclib-20250330-ame2020"
                                      + (" with Vescovi2019 Be7 table" if capture_sha else "")
+                                     + (f"; LUNA2023 carbon captures {carbon_bands}, other rates/weak convention frozen" if carbon_sha else "")
                                      + ("; fixed spectator reservoir, omitted reactions unvalidated" if abundances.spectators else "")
                                      + "; thermal neutrinos unsupported"),
-                         be7_capture_sha256=capture_sha)
+                         be7_capture_sha256=capture_sha,luna_carbon_sha256=carbon_sha,luna_carbon_bands=carbon_bands)
 
 
 def _reachable_reactions(y0):
@@ -292,10 +313,12 @@ class BurnStep:
     accepted_steps: int
     attempts: int
     be7_capture_sha256: str | None = None
+    luna_carbon_sha256: str | None = None
+    luna_carbon_bands: tuple[str,str] | None = None
 
 
 def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
-         rtol=1e-8, atol=1e-22, method="BDF", max_retries=3, be7_capture=None):
+         rtol=1e-8, atol=1e-22, method="BDF", max_retries=3, be7_capture=None, luna_carbon=None):
     """Constant thermodynamic state, stiff time integration; immutable input.
 
     Rejected solver trajectories never advance the public state. Rate
@@ -315,9 +338,10 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
     if not isinstance(max_retries,int) or isinstance(max_retries,bool) or not 0 <= max_retries <= 5:
         raise ValueError("max_retries must be integer 0..5")
     capture_sha=_capture_source(be7_capture)
+    carbon_sha,carbon_bands=_carbon_selection(luna_carbon,screening,be7_capture)
     y0=abundances.Y
     initial=np.r_[y0,np.zeros(len(REACTIONS))]
-    rates=coefficients(t)
+    rates=coefficients(t) if luna_carbon is None else coefficients(t,luna_carbon=luna_carbon)
     reachable=_reachable_reactions(y0)
     spectator_ye=abundances.spectator_electron_fraction
     spectator_debye=abundances.spectator_debye_moment
@@ -354,7 +378,7 @@ def burn(density_cgs, temperature_k, abundances, duration_s, *, screening,
         if gross>1e9 and residual>1e-5:
             continue
         return BurnStep(Abundances(tuple(end*A),abundances.spectators),duration,ext,gross,nu,gross-nu,pp,cno,
-                        drift,residual,len(result.t)-1,attempt+1,capture_sha)
+                        drift,residual,len(result.t)-1,attempt+1,capture_sha,carbon_sha,carbon_bands)
     raise BurningError("no admissible burn step after retries")
 
 
