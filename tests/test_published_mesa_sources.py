@@ -2,6 +2,9 @@
 import io
 from pathlib import Path
 import tarfile
+import subprocess
+
+import verify_published_mesa_sources as audit
 
 import numpy as np
 import pytest
@@ -18,20 +21,32 @@ def archive(entries):
     b.seek(0);return b
 
 
-def test_actual_rates_archive_bytes_match_authoritative_file_or_lfs_pointer(tmp_path):
+def test_actual_rates_archive_bytes_match_authoritative_file_or_lfs_pointer(tmp_path,monkeypatch):
     rows=[('rates_data/a',b'ordinary'),('rates_data/b',b'external bytes')]
     expected={name:(len(raw),sha(raw)) for name,raw in rows}
-    (tmp_path/'rates_data').mkdir()
-    (tmp_path/'rates_data/a').write_bytes(rows[0][1])
+    def git(*args):return subprocess.check_output(["git","-C",str(tmp_path),*args],stderr=subprocess.DEVNULL)
+    git("init");git("config","user.name","Fixture");git("config","user.email","fixture@example.invalid")
+    root=tmp_path/'data/rates_data';root.mkdir(parents=True)
+    (root/'a').write_bytes(rows[0][1])
     n,d=expected[rows[1][0]]
-    p=tmp_path/'rates_data/b'
-    p.write_text(f'version https://git-lfs.github.com/spec/v1\noid sha256:{d}\nsize {n}\n')
+    p=root/'b'
+    pointer=f'version https://git-lfs.github.com/spec/v1\noid sha256:{d}\nsize {n}\n'
+    p.write_bytes(pointer.encode())
+    git("add",".");git("commit","-m","pin reference")
+    monkeypatch.setattr(audit,"MESA_COMMIT",git("rev-parse","HEAD").decode().strip())
+    # Mutable working-tree files and even a newly committed source cannot
+    # substitute for incoming data and the independently pinned object.
+    (root/'a').write_bytes(b'wrong___');p.write_bytes(pointer.replace(d,'0'*64).encode())
+    git("add",".");git("commit","-m","change worktree")
     result=verify_rate_stream(archive(rows),expected,tmp_path)
     assert result['rates_data/a']['source']=='MESA ordinary Git bytes'
     assert result['rates_data/b']['source']=='MESA LFS SHA256'
-    p.write_text(p.read_text().replace(d,'0'*64))
+    monkeypatch.setattr(audit,"MESA_COMMIT",git("rev-parse","HEAD").decode().strip())
     with pytest.raises(ValueError,match='OID mismatch'):
+        verify_rate_stream(archive(rows[1:]),{rows[1][0]:expected[rows[1][0]]},tmp_path)
+    with pytest.raises(ValueError,match='ordinary source bytes mismatch'):
         verify_rate_stream(archive(rows),expected,tmp_path)
+    monkeypatch.setattr(audit,"MESA_COMMIT",git("rev-parse","HEAD^").decode().strip())
     with pytest.raises(ValueError,match='content checksum'):
         verify_rate_stream(archive([(rows[0][0],b'wrong___'),rows[1]]),expected,tmp_path)
     with pytest.raises(ValueError,match='missing'):

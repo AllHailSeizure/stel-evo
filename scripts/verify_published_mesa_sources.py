@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path,PurePosixPath
 import re
 import shlex
@@ -69,9 +70,22 @@ def _zstd_stream(path):
     return zstandard.ZstdDecompressor().stream_reader(open(path,"rb"),closefd=True)
 
 
-def verify_rate_stream(stream,expected,mesa_data):
+def pinned_source_bytes(mesa_root,relative):
+    """Read the immutable authoritative Git blob, never the worktree/index."""
+    p=PurePosixPath(relative)
+    if p.is_absolute() or ".." in p.parts or "\\" in relative or not p.parts:
+        raise ValueError("unsafe MESA source path")
+    try:
+        return subprocess.check_output(["git","-C",str(mesa_root),"cat-file","blob",
+                                        f"{MESA_COMMIT}:{p.as_posix()}"],
+                                       env={**os.environ,"GIT_NO_REPLACE_OBJECTS":"1"},stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"missing authoritative MESA Git blob: {relative}") from exc
+
+
+def verify_rate_stream(stream,expected,mesa_root):
     """Read actual archive members, compare to both manifest and MESA authority."""
-    root=Path(mesa_data).resolve();actual={}
+    actual={}
     with tarfile.open(fileobj=stream,mode="r|") as tf:
         for m in tf:
             p=m.name
@@ -81,9 +95,7 @@ def verify_rate_stream(stream,expected,mesa_data):
             if m.size!=n:raise ValueError(f"raw rate length mismatch: {p}")
             raw=tf.extractfile(m).read()
             if sha(raw)!=h: raise ValueError(f"raw rate content checksum mismatch: {p}")
-            local=(root/p).resolve()
-            if not local.is_relative_to(root):raise ValueError("unsafe MESA data source path")
-            source=local.read_bytes();oid=_LFS.fullmatch(source)
+            source=pinned_source_bytes(mesa_root,"data/"+p);oid=_LFS.fullmatch(source)
             if oid:
                 if oid[1].decode()!=h or int(oid[2])!=n:
                     raise ValueError(f"MESA LFS source OID mismatch: {p}")
@@ -194,8 +206,8 @@ def analyze_history(extracted,mesa_root):
     if case["testhub_sha256"]!=sha(extracted[CASE+"testhub.yml"]) or case["command_sha256"]!=sha(extracted[CASE+"command.txt"]):
         raise ValueError("published case provenance digest mismatch")
     for name in INLISTS:
-        source=Path(mesa_root)/"star/test_suite/1M_pre_ms_to_wd"/PurePosixPath(name).name
-        if source.read_bytes()!=extracted[name]:raise ValueError(f"MESA pinned inlist mismatch: {name}")
+        source=pinned_source_bytes(mesa_root,"star/test_suite/1M_pre_ms_to_wd/"+PurePosixPath(name).name)
+        if source!=extracted[name]:raise ValueError(f"MESA pinned inlist mismatch: {name}")
     header,v=parse_history(extracted[HISTORY_PATH])
     if v["center_h1"][-1]>1e-4:raise ValueError("published test did not reach stated H depletion endpoint")
     events=[cross(v,"center_h1",h,descending=True) for h in (.5,.2,.05)]
@@ -222,7 +234,7 @@ def make_report(mesa_root,rates_archive,rates_manifest,history_archive,history_m
     check_archive(rates_archive,RATES_ARCHIVE);check_archive(history_archive,HISTORY_ARCHIVE)
     r=read_manifest(Path(rates_manifest).read_bytes(),RATES_MANIFEST_SHA)
     h=read_manifest(Path(history_manifest).read_bytes(),HISTORY_MANIFEST_SHA)
-    with _zstd_stream(rates_archive) as f: actual=verify_rate_stream(f,r,root/"data")
+    with _zstd_stream(rates_archive) as f: actual=verify_rate_stream(f,r,root)
     if len(actual)!=92:raise ValueError("unexpected pinned raw rates file count")
     with _zstd_stream(history_archive) as f: extracted=extract_history_stream(f,h)
     return dict(mesa_commit=MESA_COMMIT,publisher_commit=PUBLISHER_COMMIT,
