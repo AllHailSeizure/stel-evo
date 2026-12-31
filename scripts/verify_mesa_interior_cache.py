@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 import numpy as np
-from scipy.interpolate import RectBivariateSpline,make_interp_spline,NdBSpline
+from scipy.interpolate import RectBivariateSpline,make_interp_spline,BSpline
 from stel_evo.opal_opacity import SOURCE_SHA256
 from stel_evo.mesa_core_reference import CRAD
 from verify_mesa_core_profile import PROFILE_SHA,PROBE_SHA,composition,verify_versions
@@ -98,11 +98,16 @@ class Tensor:
 class ClampedTensor:
     def __init__(self,r,t,data):
         self.r=np.asarray(r);self.t=np.asarray(t);a=make_interp_spline(self.r,data,axis=1,bc_type='clamped');b=make_interp_spline(self.t,a.c,axis=2,bc_type='clamped')
-        self.spline=NdBSpline((a.t,b.t),np.transpose(b.c,(1,0,2)),(3,3),extrapolate=False)
+        # Vector-valued nested public BSpline evaluation is available in the
+        # declared SciPy >=1.11 range. The second spline acts on the first
+        # spline's coefficients, preserving both original clamped axes.
+        self.r_knots,self.r_degree=a.t,a.k
+        self.t_coefficients=b
     def eval(self,r,t):
         if not self.r[0]<=r<=self.r[-1] or not self.t[0]<t<self.t[-1]:raise ValueError('outside original conductivity spline')
-        q=np.array([[r,t]])
-        return tuple(np.asarray(self.spline(q,nu=nu))[0] for nu in ((0,0),(1,0),(0,1)))
+        a=BSpline(self.r_knots,self.t_coefficients(t),self.r_degree,axis=0,extrapolate=False)
+        b=BSpline(self.r_knots,self.t_coefficients(t,nu=1),self.r_degree,axis=0,extrapolate=False)
+        return np.asarray(a(r)),np.asarray(a(r,nu=1)),np.asarray(b(r))
 
 
 class FastConductivity:

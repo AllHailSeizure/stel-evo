@@ -111,3 +111,43 @@ criteria. Outside candidate state is a rejection, not a reason for
 extrapolation or reanchoring. Previously failed historical MESA energy,
 geometry, explicit-Zeta gradient and velocity gates unchanged. No M3
 closure, exterior photosphere or complete stellar model claim.
+
+### Compatibility correction (Codex review P2)
+
+The initial qualified implementation used `NdBSpline`, introduced after
+this package's declared SciPy 1.11 minimum. Do not raise the dependency
+for an optional research script. Apply the exact same clamped tensor
+interpolation by evaluating the second-axis vector B-spline on the
+first-axis coefficients, then a public vector-valued `BSpline` on the
+first axis, including analytic derivatives. Both APIs and their axis,
+coefficient and clamped boundary behavior are documented for SciPy 1.11.0:
+[BSpline](https://docs.scipy.org/doc/scipy-1.11.0/reference/generated/scipy.interpolate.BSpline.html),
+[make_interp_spline](https://docs.scipy.org/doc/scipy-1.11.0/reference/generated/scipy.interpolate.make_interp_spline.html).
+No actual SciPy 1.11 environment was locally available; synthetic and
+actual independent source validation run on existing SciPy 1.17.0, without
+claiming minimum-version runtime testing. Original qualified report and
+cache preserved, all frozen node/probe/domain criteria unchanged; no
+BVP execution before compatibility review.
+
+Before compatibility-rerun outputs, require exact plan and cache bytes,
+identical admitted/excluded identities and all qualification flags; new
+source/installed compatibility reports byte-identical. The solely replaced
+conductivity tensor should preserve source effective/radiative opacity and
+conductivity scalar values to 1e−12 relative and analytic derivatives to
+1e−9 absolute against original qualified report. Original scientific
+thresholds remain unchanged; report differences in numerical diagnostics
+without using agreement to select the implementation or retune gates.
+
+Corrected source run: exact plan and original cache bytes unchanged
+(`3e0e41bd7871511934a6657e8d81b619c2c241f9e888167da0eff8a395be4958`),
+all 6,786 identities and eligibility/qualification flags unchanged
+(6,781 pass, five predeclared exclusions), every EOS field byte-for-byte
+identical. Corrected source report SHA256
+`b6a63c736d4e70151dc095c796d14757cde4919072c482851d1154739c612f86`.
+Compared to the earlier qualified report, max effective opacity relative
+2.22045e−16, raw radiative opacity exactly unchanged, conductivity
+pot/cond relative 1.64313e−14, conductivity derivative absolute
+1.55432e−14 and whole effective derivative absolute 1.33227e−15.
+All predeclared compatibility and scientific gates remain satisfied; no
+source domain or dependency-minimum change. The original qualified report
+is retained separately, not silently replaced.
