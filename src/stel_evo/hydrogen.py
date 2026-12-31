@@ -139,8 +139,16 @@ class Abundances:
         return math.fsum(sp.Z*sp.Y for sp in self.spectators)
 
     @property
+    def spectator_ion_charge2(self):
+        return math.fsum(sp.Z**2*sp.Y for sp in self.spectators)
+
+    @property
     def spectator_debye_moment(self):
-        return math.fsum((sp.Z+sp.Z**2)*sp.Y for sp in self.spectators)
+        return self.spectator_electron_fraction+self.spectator_ion_charge2
+
+    @property
+    def ion_charge2(self):
+        return float((Z*Z) @ self.Y)+self.spectator_ion_charge2
 
     @property
     def electron_fraction(self):

@@ -12,7 +12,7 @@ nuclides, are not admitted. Spectator abundances never change in the local
 reaction integrator. All ions nevertheless contribute to charge neutrality
 (sum ZY), the fully ionized particle count (sum (Z+1)Y) and the classical
 Debye factor (sum (Z+Z²)Y), and to the electron density used by capture rates
-and isotope Thomson scattering. Reaction heat and nuclear rest-mass changes
+and isotope Thomson scattering and classical free-free absorption (sum Z²Y). Reaction heat and nuclear rest-mass changes
 come only from the active network, not the conserved spectator inventory.
 
 The frozen FreeEOS mapping includes explicitly supported spectator elements
