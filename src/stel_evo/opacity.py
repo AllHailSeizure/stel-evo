@@ -10,7 +10,7 @@ import math
 import numpy as np
 from scipy.special import roots_laguerre
 
-from .hydrogen import Abundances, Z
+from .hydrogen import Abundances
 from .microphysics import K_B_CGS, M_U_CGS, SIGMA_T_CGS, positive, nonnegative
 
 H_CGS=6.62607015e-27
@@ -69,7 +69,7 @@ class FullyIonizedFreeFreeRosseland:
         if not (1<=rho<=200 and 5e6<=t<=4e7):
             raise ValueError("candidate free-free opacity outside hot numerical domain")
         ye=c.electron_fraction
-        ion_charge2=float((Z*Z) @ c.Y)
+        ion_charge2=c.ion_charge2
         # n_e=rho*Ye/m_u, sum(Z_i^2 n_i)=rho*sum(Z_i^2 Y_i)/m_u.
         s=SIGMA_T_CGS*ye/M_U_CGS
         f=(FREE_FREE_CGS*(H_CGS/K_B_CGS)**3*self.gaunt_factor

@@ -113,3 +113,19 @@ def test_evolution_checkpoint_binds_optional_source(tmp_path,monkeypatch):
                 tolerance=1e-5,points=201,be7_capture=table)
     assert new.be7_capture_sha256==digest and new.central_hydrogen<state.central_hydrogen
     assert new.energy.relative_residual<1e-5
+
+
+def test_tabulated_capture_uses_spectator_electrons(tmp_path,monkeypatch):
+    from stel_evo.hydrogen import SpectatorIsotope
+    p,digest=synthetic_file(tmp_path,monkeypatch)
+    table=be7_capture.Be7CaptureTable(p)
+    ne=SpectatorIsotope("ne20",20,10,-7.041931310,.5,"MESA 26.4.1 isotope table")
+    a=Abundances.from_mass_fractions({"be7":.5},spectators=(ne,))
+    rho,t=10.,3e7
+    # Independent electron count includes both elements, not an active-only
+    # renormalization. The table already includes the density dependence.
+    ye=4*.5/7+10*.5/20
+    expected=10**(-8+.4*math.log10(rho*ye)-.2*(math.log10(t)-7))*.5/7
+    r=evaluate(rho,t,a,screening="none",be7_capture=table)
+    assert r.flux[REACTIONS.index("be7ec")]==pytest.approx(expected,rel=1e-13)
+    assert r.be7_capture_sha256==digest

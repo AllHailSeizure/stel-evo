@@ -62,3 +62,25 @@ def test_isotope_charge_moment_and_units():
         FullyIonizedFreeFreeRosseland(0)
     with pytest.raises(ValueError):
         model(MassState(1.,0.,state.pressure_cgs,1e5,rho,mix))
+
+
+@pytest.mark.parametrize("neon_fraction",[.02,1.])
+def test_spectator_squared_ion_charge_in_free_free(neon_fraction):
+    from stel_evo.hydrogen import SpectatorIsotope
+    ne=SpectatorIsotope("ne20",20,10,-7.041931310,neon_fraction,
+                        "MESA 26.4.1 isotope table")
+    mix=Abundances.from_mass_fractions({"p":1-neon_fraction},spectators=(ne,))
+    rho,t=100.,1.5e7
+    # Independent actual particle number densities, including spectator
+    # charge squared. Pure spectator plasma must still absorb free-free.
+    ye=1-neon_fraction+10*neon_fraction/20
+    ion2=1-neon_fraction+100*neon_fraction/20
+    ne_density=rho*ye/M_U_CGS
+    ion2_density=rho*ion2/M_U_CGS
+    scatter=SIGMA_T_CGS*ne_density/rho
+    ff=3.7e8*ne_density*ion2_density/(rho*t**.5)*(6.62607015e-27/(K_B_CGS*t))**3
+    p=rho*K_B_CGS*t/(mix.mu*M_U_CGS)
+    model=FullyIonizedFreeFreeRosseland(1.)
+    actual=model(MassState(0.,0.,p,t,rho,mix))
+    assert actual==pytest.approx(reference(scatter,ff),rel=2e-6)
+    assert actual>scatter
