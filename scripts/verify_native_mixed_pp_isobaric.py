@@ -57,9 +57,12 @@ class PressureEnthalpy:
         J=pressure_enthalpy_jacobian(p,rho,temp,self.p_ext,self.h0)
         if not np.isfinite(r).all():raise ValueError('nonfinite isobaric physical residual')
         return r,J,rho,temp,p
-    def solve(self,ab,target):
+    def solve(self,ab,target,*,initial_logs=None):
         if not math.isfinite(target) or target<=0:raise ValueError('invalid physical enthalpy target')
-        logs=self.logs.copy();r,J,rho,temp,p=self.state(logs,ab,target)
+        # Optional research numerical seed only; never modify physical bounds.
+        logs=self.logs.copy() if initial_logs is None else np.asarray(initial_logs,dtype=float).copy()
+        if logs.shape!=(2,):raise ValueError('invalid pressure/enthalpy numerical seed shape')
+        r,J,rho,temp,p=self.state(logs,ab,target)
         for n in range(NEWTON_CAP+1):
             norm=float(max(abs(r)))
             if norm<=NEWTON_TOL:return rho,temp,p,n,norm
