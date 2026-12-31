@@ -68,7 +68,7 @@ class TwoCell:
         self.r0=np.asarray(self.r0);self.h0=np.asarray(self.h0);self.e0=np.asarray(self.e0);self.f0=np.asarray(self.f0);self.ext_scale=float(max(self.f0[:,0].max(),self.f0[:,2].max())*DURATION)
         if self.ext_scale<=0 or max(relative(f[0],f[1]) for f in self.f0)>1e-14:raise ValueError('two-cell initial D balance invalid')
         if abs(float(A@self.y0[0])-float(A@self.y0[1]))>ABS_LEDGER:raise ValueError('equal-cell active baryon inventories differ')
-        self.max_newton=0;self.rhs_calls=0;self.maximum_rhs_trial_tau=0.;self.inversion_requests=0
+        self.max_newton=0;self.rhs_calls=0;self.maximum_rhs_trial_tau=0.;self.inversion_requests=0;self.pressure_seed=None
     def decode(self,state):
         s=np.asarray(state,dtype=float).reshape(2,7)
         if not np.isfinite(s).all():raise ValueError('nonfinite two-cell trial')
@@ -84,7 +84,10 @@ class TwoCell:
         for i,(a,H) in enumerate(zip(ab,h)):
             if np.array_equal(s[i],np.zeros(7)):r,t,p=self.r0[i],self.t0[i],self.points0[i]
             else:
-                self.inversion_requests+=1;r,t,p,n,_=self.inv.solve(a,H);self.max_newton=max(self.max_newton,n)
+                self.inversion_requests+=1
+                if self.pressure_seed is None:r,t,p,n,_=self.inv.solve(a,H)
+                else:r,t,p,n,_=self.inv.solve(a,H,initial_logs=self.pressure_seed(i,s[i]))
+                self.max_newton=max(self.max_newton,n)
             rho.append(r);temp.append(t);points.append(p);ff.append(fluxes(r,bare_rates(t),a.Y) if burn else np.zeros(3))
         y=np.asarray([a.Y for a in ab]);mix=(y[1]-y[0])*MIX_FACTOR;mh=float(h[1]-h[0])*MIX_FACTOR
         return dict(ab=ab,y=y,h=h,ext=ext,rho=np.asarray(rho),temp=np.asarray(temp),points=points,flux=np.asarray(ff),mix=np.asarray([mix,-mix]),mix_h=np.asarray([mh,-mh]))
