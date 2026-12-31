@@ -89,6 +89,7 @@ def grid_state(i,j):
 
 
 def source_batch(driver,eps,nodes):
+    driver=Path(driver).resolve(strict=True)
     lines=[]
     for idx,(rho,temp) in enumerate(nodes,1):
         lines.append(f"{idx} 1 {rho:.17g} {temp:.17g} "+" ".join(f"{v:.17g}" for v in eps))
@@ -144,6 +145,7 @@ def thermodynamic_residuals(values,derivs,rho,temp):
 
 
 def verify(mesa:Path,archived:Path,archive:Path,driver:Path):
+    driver=driver.resolve(strict=True)
     verify_sources(mesa,archived);authenticate(archive,ARCHIVE_SHA256)
     for p,h in GRID_SOURCES.items():authenticate(mesa/p,h)
     f,w=builder_mix(mesa);axes=composition_axes(mesa)

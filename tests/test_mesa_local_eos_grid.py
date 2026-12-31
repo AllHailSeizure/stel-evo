@@ -35,3 +35,19 @@ def test_local_tensor_spline_exact_cubic_and_chain_rule():
     with pytest.raises(ValueError,match="invalid local"):local_indices(q,Q0,DQ,NQ,3)
     with pytest.raises(ValueError,match="outside original"):grid_state(NQ,0)
     with pytest.raises(ValueError,match="out of local"):local_spline(qs[-1]+1,t,qi,ti,data)
+
+
+def test_native_driver_resolved_when_path_is_bare(tmp_path,monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    import math
+    import verify_mesa_local_eos_grid as mod
+    monkeypatch.chdir(tmp_path)
+    driver=tmp_path/"freeeos_builder_driver"
+    driver.touch()
+    d=np.ones(22); d[0]=1;d[1]=1;d[2]=math.log(1e17);d[5]=math.log(100);d[8]=1e15;d[11]=1e9
+    def fake_run(args,**kwargs):
+        assert args==[str(driver.resolve())]
+        return SimpleNamespace(returncode=0,stdout="RESULT "+" ".join(map(str,d))+"\n")
+    monkeypatch.setattr(mod.subprocess,"run",fake_run)
+    assert mod.source_batch(Path("./freeeos_builder_driver"),np.ones(20),[(100.,1e7)]).shape==(1,4)
