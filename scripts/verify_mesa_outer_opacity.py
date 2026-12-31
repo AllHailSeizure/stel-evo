@@ -104,20 +104,24 @@ def smoothed(raw,ts):
     return a
 
 
-def low_independent_table(raw,rs,ts):
+def low_independent_table(raw,rs,ts,coordinate_func=None):
     rs=np.asarray(rs,dtype=np.float32);ts=np.asarray(ts,dtype=np.float32);a=smoothed(raw,ts);splines=[steffen(rs,row) for row in a]
     def eval(r,t):
-        lr=np.float32(np.log10(np.float32(10.**r)));lt=np.float32(np.log10(np.float32(10.**(t-6))*np.float32(1e6)));lr=np.clip(lr,rs[0]+np.float32(1e-6),rs[-1]-np.float32(1e-6));lt=np.clip(lt,ts[0]+np.float32(1e-6),ts[-1]-np.float32(1e-6));j=int(np.searchsorted(ts,lt,side='right'))-1;lo=0 if j==0 else j-2 if j>=len(ts)-2 else j-1
+        if coordinate_func is None:
+            lr=np.float32(np.log10(np.float32(10.**r)));lt=np.float32(np.log10(np.float32(10.**(t-6))*np.float32(1e6)));lr=np.clip(lr,rs[0]+np.float32(1e-6),rs[-1]-np.float32(1e-6));lt=np.clip(lt,ts[0]+np.float32(1e-6),ts[-1]-np.float32(1e-6))
+        else:
+            lr,lt=map(np.float32,coordinate_func(r,t,rs,ts))
+        j=int(np.searchsorted(ts,lt,side='right'))-1;lo=0 if j==0 else j-2 if j>=len(ts)-2 else j-1
         return float(steffen(ts[lo:lo+4],np.array([splines[k](lr) for k in range(lo,lo+4)],dtype=np.float32))(lt))
     return eval
 
 
-def low_native(driver,raw,rs,ts,points):
+def low_native(driver,raw,rs,ts,points,coordinate_func=None):
     txt=f'{len(rs)} {len(ts)} {len(points)}\n'+' '.join(map(str,rs))+'\n'+' '.join(map(str,ts))+'\n'+'\n'.join(' '.join(map(str,row)) for row in raw)+'\n'+''.join(f'{i} {r:.17g} {t:.17g}\n' for i,(r,t) in enumerate(points,1))
     p=subprocess.run([str(driver)],input=txt,text=True,capture_output=True,timeout=90)
     a=np.asarray([list(map(float,l.split()[1:])) for l in p.stdout.splitlines() if l.startswith('RESULT ')])
     if p.returncode or a.shape!=(len(points),3) or not np.isfinite(a).all() or not np.array_equal(a[:,0],np.arange(1,len(points)+1)):raise ValueError('conditional current source low-T native batch failed')
-    independent=low_independent_table(raw,rs,ts);out=[]
+    independent=low_independent_table(raw,rs,ts,coordinate_func);out=[]
     for (r,t),(_,v,fmt) in zip(points,a):
         error=abs(v-independent(r,t))
         if error>DIFF_TOL or fmt!=float(format(v,'.3f')):out.append(dict(rejection='conditional current low-T independent Steffen/format mismatch',independent_error=float(error)))
@@ -200,7 +204,7 @@ def layer(row,case,axes,cache,raw_high,raw_low,con):
     return out
 
 
-def verify(new,old,profile,eos_proof,kap_archive,high_raw,high_driver,low_driver,report):
+def verify(new,old,profile,eos_proof,kap_archive,high_raw,high_driver,low_driver,report,low_coordinates=None,coordinate_control=None):
     rows,cases,axes,requests=axes_and_plan(new,old,profile,eos_proof);high_raw=authenticate(high_raw,SOURCE_SHA256).resolve(strict=True);high_driver=authenticate(high_driver,HIGH_DRIVER_SHA).resolve(strict=True);low_driver=authenticate(low_driver,LOW_DRIVER_SHA).resolve(strict=True);raw_high=OpalGS98(high_raw);con=OuterConductivity(old/'kap/preprocessor/condtabl.d');cache={}
     with TemporaryDirectory() as tmp:
         raw_low=unpack_ferguson(kap_archive,Path(tmp))
@@ -212,7 +216,7 @@ def verify(new,old,profile,eos_proof,kap_archive,high_raw,high_driver,low_driver
                 try:
                     if route=='high':vals=high_native(high_driver,high_raw,X,pts)
                     else:
-                        ax,ts,rs=raw_low._axes;ix=int(np.where(ax==X)[0][0]);vals=low_native(low_driver,raw_low._grid[ix],rs,ts,pts)
+                        ax,ts,rs=raw_low._axes;ix=int(np.where(ax==X)[0][0]);vals=low_native(low_driver,raw_low._grid[ix],rs,ts,pts,low_coordinates)
                 except (ValueError,subprocess.TimeoutExpired,OverflowError,FloatingPointError) as exc:vals=[dict(rejection=str(exc)) for _ in sub]
                 for (i,j),v in zip(sub,vals):cache[(route,X,i,j)]=v
             # Independent single-point order controls on each source/X group.
@@ -221,7 +225,7 @@ def verify(new,old,profile,eos_proof,kap_archive,high_raw,high_driver,low_driver
                 try:
                     if route=='high':b=high_native(high_driver,high_raw,X,pt)[0]
                     else:
-                        ax,ts,rs=raw_low._axes;ix=int(np.where(ax==X)[0][0]);b=low_native(low_driver,raw_low._grid[ix],rs,ts,pt)[0]
+                        ax,ts,rs=raw_low._axes;ix=int(np.where(ax==X)[0][0]);b=low_native(low_driver,raw_low._grid[ix],rs,ts,pt,low_coordinates)[0]
                 except (ValueError,subprocess.TimeoutExpired,OverflowError,FloatingPointError) as exc:b={'rejection':str(exc)}
                 if 'rejection' in a or 'rejection' in b:repeat.append(dict(key=key,qualified=False,reasons=[a.get('rejection'),b.get('rejection')]))
                 else:
@@ -230,6 +234,7 @@ def verify(new,old,profile,eos_proof,kap_archive,high_raw,high_driver,low_driver
     bad=Counter(v['rejection'] for v in cache.values() if 'rejection' in v)
     out=dict(scope='actual archived outer opacity; exact old high-T original source preprocessing, conditional CURRENT low-T (old implementation unavailable), original old runtime blend and conditional conductivity clamp; not physical opacity extrapolation or stellar evolution',profile_sha256=PROFILE_SHA,eos_proof_sha256=EOS_PROOF_SHA,zone_ids_sha256=OUTER_ZONES_SHA,kap_archive_sha256=KAP_ARCHIVE_SHA,source_node_keys_sha256=NODE_KEYS_SHA,high_driver_sha256=HIGH_DRIVER_SHA,conditional_current_low_driver_sha256=LOW_DRIVER_SHA,low_current_source_pins=LOW_SOURCE_PINS,source_nodes=len(cache),rejected_nodes=dict(bad),rejected_source_node_keys=[[*k,v] for k,v in sorted(cache.items()) if 'rejection' in v],source_repeat=repeat,source_values_sha256=sha256(json.dumps([[*k,v] for k,v in sorted(cache.items())],separators=(',',':'),allow_nan=False).encode()).hexdigest(),frozen=dict(pads=PADS,XS=XS,Z=Z,batch=BATCH,parity_tolerance=TOL,derivative_tolerance=DIFF_TOL,whole_fd=H),rows=results)
     out['qualified']=all(x['qualified'] for x in results) and all(x['qualified'] for x in repeat);out['qualified_layers']=sum(x['qualified'] for x in results)
+    if coordinate_control is not None:out['coordinate_control']=coordinate_control
     report.write_text(json.dumps(out,indent=2,sort_keys=True,allow_nan=False)+'\n')
 
 
