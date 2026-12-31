@@ -1,0 +1,38 @@
+name: MESA reference research
+
+# Deliberately isolated to a single same-repository research PR, not the
+# ordinary CI, review or publishing path. No secret or write permissions.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - .github/workflows/mesa-reference-research.yml
+      - scripts/run_mesa_reference_build.sh
+      - scripts/mesa_reference_smoke.f90
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesa-reference-research-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  reference:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'research/m3-mesa-reference-build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build pinned independent MESA EOS and kap
+        run: bash scripts/run_mesa_reference_build.sh
+      - name: Preserve reference build evidence, not software binaries
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mesa-reference-evidence
+          path: mesa-reference-evidence/
+          if-no-files-found: warn
+          retention-days: 14
