@@ -19,5 +19,8 @@ def test_sample_reader_fails_closed(tmp_path,monkeypatch):
     out=control.samples(p)
     assert list(out)==[5,10]
     assert list(out[10])==[1e-9,2e-9,3e-9]
-    p.write_text(p.read_text().replace("1e-9","nan"))
+    exact=p.read_text()
+    p.write_text(exact.replace("T9 = 0.005","T9 = 0.0059"))
+    with pytest.raises(ValueError,match="exact required published node"):control.samples(p)
+    p.write_text(exact.replace("1e-9","nan"))
     with pytest.raises(ValueError,match="invalid source sample"):control.samples(p)

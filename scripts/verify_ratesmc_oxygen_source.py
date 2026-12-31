@@ -24,15 +24,19 @@ def source_output(path,expected):
     for line in lines[4:]:
         if not line.strip():continue
         fields=line.split()
-        t=int(Decimal(fields[0])*1000)
-        if t in TEMPS:out[t]=tuple(Decimal(v) for v in fields[1:4])
+        t=Decimal(fields[0])*1000
+        if t in TEMPS:
+            if t in out:raise ValueError("duplicate published temperature")
+            out[int(t)]=tuple(Decimal(v) for v in fields[1:4])
     if tuple(out)!=TEMPS:raise ValueError("wrong published nodes")
     return out
 
 def samples(path):
     data={}
     for m in re.finditer(r"T9 = ([\d.]+)\nSamples = (\d+)\n(.*?)(?:\n\n|\Z)",Path(path).read_text(),re.S):
-        t=int(Decimal(m[1])*1000);n=int(m[2]);x=np.asarray(list(map(float,m[3].split())))
+        exact=Decimal(m[1])*1000
+        if exact not in TEMPS:raise ValueError("sample temperature is not an exact required published node")
+        t=int(exact);n=int(m[2]);x=np.asarray(list(map(float,m[3].split())))
         if t in data or n!=N or len(x)!=N or not np.isfinite(x).all() or min(x)<=0:raise ValueError("invalid source sample")
         data[t]=np.sort(x)
     if tuple(data)!=TEMPS:raise ValueError("wrong source sample temperature list")
