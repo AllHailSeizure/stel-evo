@@ -62,6 +62,8 @@ class EvolutionState:
             raise ValueError("invalid Be7 capture source digest")
         if self.screening not in ("none","weak_debye"):
             raise ValueError("invalid checkpoint screening")
+        if self.profile.eos=="research_fermi_gas" and (self.screening!="none" or self.be7_capture_sha256 is not None):
+            raise ValueError("research Fermi evolution requires bare rates, no Be7 replacement")
         spectators=tuple(self.uniform_spectators)
         for r in x:
             Abundances(tuple(r),spectators)
@@ -108,8 +110,8 @@ def _check_domain(p):
     if (np.any(p.temperature_k<5e6) or np.any(p.temperature_k>4e7)
         or np.any(p.density_cgs<1.) or np.any(p.density_cgs>200.)):
         raise BurningError("profile outside candidate burning domain; cooler layers not validated")
-    # Candidate fully ionized EOS (with optional radiation) has no degeneracy
-    # or partial ionization. The external physical validity gate remains open.
+    # The opt-in research Fermi EOS is nonrelativistic and fully ionized;
+    # neither it nor the analytic EOS models certify physical source coverage.
     if p.surface_luminosity<=0:
         raise BurningError("positive surface luminosity required")
 
@@ -125,6 +127,8 @@ def initialize(boundary,scales,abundances,opacity,*,shells=16,screening,
     if abundances.spectators and not research_uniform_spectators:
         raise ValueError("spectator evolution requires explicit research_uniform_spectators=True")
     capture_sha=_capture_source(be7_capture)
+    if eos=="research_fermi_gas" and (screening!="none" or capture_sha is not None):
+        raise ValueError("research Fermi evolution requires bare rates, no Be7 replacement")
     edges=np.linspace(0,boundary.mass_g,shells+1)
     edges[-1]=boundary.mass_g
     x=np.tile(abundances.X,(shells,1))
