@@ -5,6 +5,7 @@ are not a verified full-star main-sequence model. Unsupported layers halt.
 """
 from dataclasses import dataclass, fields
 import math
+import hashlib
 import json
 import re
 
@@ -12,7 +13,7 @@ import numpy as np
 from scipy.integrate import simpson
 from scipy.interpolate import PchipInterpolator
 
-from .hydrogen import Abundances, A, SPECIES, BurningError, burn, evaluate, mix_shells, _DATA, _capture_source
+from .hydrogen import Abundances, SpectatorIsotope, A, SPECIES, BurningError, burn, evaluate, mix_shells, _DATA, _capture_source
 from .mass_structure import MassBoundary, MassProfile, MassState, solve_mass_structure
 from .microphysics import G_CGS, positive
 from .stellar_eos import specific_internal_energy
@@ -44,6 +45,7 @@ class EvolutionState:
     shell_cno_heat_erg_g_s: np.ndarray | None = None
     shell_neutrino_erg_g_s: np.ndarray | None = None
     be7_capture_sha256: str | None = None
+    uniform_spectators: tuple[SpectatorIsotope,...] = ()
 
     def __post_init__(self):
         e=np.array(self.mass_edges_g,dtype=float,copy=True)
@@ -60,8 +62,10 @@ class EvolutionState:
             raise ValueError("invalid Be7 capture source digest")
         if self.screening not in ("none","weak_debye"):
             raise ValueError("invalid checkpoint screening")
+        spectators=tuple(self.uniform_spectators)
         for r in x:
-            Abundances(tuple(r))
+            Abundances(tuple(r),spectators)
+        object.__setattr__(self,"uniform_spectators",spectators)
         for n in ("shell_pp_heat_erg_g_s","shell_cno_heat_erg_g_s","shell_neutrino_erg_g_s"):
             if getattr(self,n) is not None:
                 ar=np.array(getattr(self,n),dtype=float,copy=True)
@@ -83,12 +87,12 @@ def _centers(edges):
     return (edges[1:]+edges[:-1])/2
 
 
-def _composition(edges,x):
+def _composition(edges,x,uniform_spectators=()):
     m=_centers(edges)
     # Uniform mass shells: linear interpolation between uniform centers with
     # constant endpoint extension has exact global inventory integral.
     def comp(mass):
-        return Abundances(tuple(np.interp(mass,m,col) for col in x.T))
+        return Abundances(tuple(np.interp(mass,m,col) for col in x.T),uniform_spectators)
     return comp
 
 
@@ -111,12 +115,15 @@ def _check_domain(p):
 
 
 def initialize(boundary,scales,abundances,opacity,*,shells=16,screening,
-               initial_profile=None,tolerance=1e-7,points=1001,eos="ideal_gas",be7_capture=None):
-    """Find an equilibrated constant-composition burning state, if supported."""
+               initial_profile=None,tolerance=1e-7,points=1001,eos="ideal_gas",be7_capture=None,
+               research_uniform_spectators=False):
+    """Find equilibrium; explicitly opt in to a uniform fixed spectator research reservoir."""
     if not isinstance(abundances,Abundances) or not isinstance(shells,int) or isinstance(shells,bool) or shells<2:
         raise ValueError("initial isotope mix and >=2 shells required")
-    if abundances.spectators:
-        raise ValueError("spectator evolution requires shell/checkpoint support; local burn only")
+    if type(research_uniform_spectators) is not bool:
+        raise ValueError("research_uniform_spectators must be bool")
+    if abundances.spectators and not research_uniform_spectators:
+        raise ValueError("spectator evolution requires explicit research_uniform_spectators=True")
     capture_sha=_capture_source(be7_capture)
     edges=np.linspace(0,boundary.mass_g,shells+1)
     edges[-1]=boundary.mass_g
@@ -131,7 +138,7 @@ def initialize(boundary,scales,abundances,opacity,*,shells=16,screening,
     return EvolutionState(0.,edges,x,p,screening,None,0,
                           np.array([v.pp_heat_erg_g_s for v in local]),
                           np.array([v.cno_heat_erg_g_s for v in local]),
-                          np.array([v.reaction_neutrino_erg_g_s for v in local]),capture_sha)
+                          np.array([v.reaction_neutrino_erg_g_s for v in local]),capture_sha,abundances.spectators)
 
 
 def _integral_on_mass(x, values, M):
@@ -210,14 +217,17 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
         t=.5*(old_temperature+_sample(trial,m,"temperature_k"))
         d=.5*(old_density+_sample(trial,m,"density_cgs"))
         conv=_sample(trial,m,"nabla_rad")>_sample(trial,m,"nabla_ad")
-        source_x=mix_shells(edges,state.shell_mass_fractions,conv)
-        steps=[burn(float(di),float(ti),Abundances(tuple(x)),dt,screening=screening,be7_capture=be7_capture)
+        source_x=mix_shells(edges,state.shell_mass_fractions,conv,uniform_spectators=state.uniform_spectators)
+        steps=[burn(float(di),float(ti),Abundances(tuple(x),state.uniform_spectators),dt,screening=screening,be7_capture=be7_capture)
                for di,ti,x in zip(d,t,source_x)]
-        new_x=mix_shells(edges,np.array([s.abundances.X for s in steps]),conv)
+        if any(s.abundances.spectators!=state.uniform_spectators for s in steps):
+            raise BurningError("local burn altered the fixed spectator inventory")
+        new_x=mix_shells(edges,np.array([s.abundances.X for s in steps]),conv,
+                         uniform_spectators=state.uniform_spectators)
         q=np.array([s.heat_erg_g/dt for s in steps])
         if np.max(abs(new_x-state.shell_mass_fractions))>.01:
             raise BurningError("composition change >0.01 per step; retry smaller dt")
-        comp=_composition(edges,new_x)
+        comp=_composition(edges,new_x,state.uniform_spectators)
         def net(s):
             x=(s.mass_g/old.mass_total_g)**(1/3)
             P0=float(old_p_interp(x))
@@ -249,15 +259,23 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
             return EvolutionState(state.age_s+dt,edges,new_x,updated,screening,ledger,it,
                                   np.array([s.pp_heat_erg_g/dt for s in steps]),
                                   np.array([s.cno_heat_erg_g/dt for s in steps]),
-                                  np.array([s.reaction_neutrino_erg_g/dt for s in steps]),state.be7_capture_sha256)
+                                  np.array([s.reaction_neutrino_erg_g/dt for s in steps]),state.be7_capture_sha256,
+                                  state.uniform_spectators)
         trial=updated; trial_x=new_x
     raise BurningError("coupled burn/structure did not converge; retry smaller dt")
+
+def _spectator_digest(records):
+    return hashlib.sha256(json.dumps(records,sort_keys=True,separators=(",",":"),
+                                     ensure_ascii=True,allow_nan=False).encode("ascii")).hexdigest()
+
 
 def make_checkpoint(state: EvolutionState, configuration_id: str):
     """JSON checkpoint. Caller freezes configuration (including opacity law).
 
     A configuration ID must be supplied again at restart; this deliberately
-    does not deserialize executable user-provided callbacks.
+    does not deserialize executable user-provided callbacks. An explicit
+    uniform spectator inventory is recorded in schema 4; active-only states
+    retain schema 3 for compatibility.
     """
     if not isinstance(configuration_id,str) or not configuration_id.strip():
         raise ValueError("nonempty configuration ID required")
@@ -267,13 +285,20 @@ def make_checkpoint(state: EvolutionState, configuration_id: str):
     data=record(state)
     data["profile"]=record(state.profile)
     data["energy"]=record(state.energy) if state.energy is not None else None
-    return json.dumps({"schema":3,"configuration_id":configuration_id,
+    schema=3
+    if state.uniform_spectators:
+        schema=4
+        data["uniform_spectators"]=[record(sp) for sp in state.uniform_spectators]
+        data["uniform_spectator_sha256"]=_spectator_digest(data["uniform_spectators"])
+    else:
+        del data["uniform_spectators"]
+    return json.dumps({"schema":schema,"configuration_id":configuration_id,
                        "rate_sha256":_DATA["rate_sha256"],"state":data},allow_nan=False)
 
 
 def restore_checkpoint(text,configuration_id):
     data=json.loads(text)
-    if (data.get("schema") not in (1,2,3) or data.get("configuration_id")!=configuration_id
+    if (data.get("schema") not in (1,2,3,4) or data.get("configuration_id")!=configuration_id
         or not isinstance(configuration_id,str) or not configuration_id.strip()
         or data.get("rate_sha256")!=_DATA["rate_sha256"]):
         raise ValueError("incompatible evolution checkpoint")
@@ -282,14 +307,26 @@ def restore_checkpoint(text,configuration_id):
         if "be7_capture_sha256" in s:
             raise ValueError("unexpected Be7 source in legacy checkpoint")
     elif "be7_capture_sha256" not in s:
-        raise ValueError("Be7 source absent from v3 checkpoint")
+        raise ValueError("Be7 source absent from v3/v4 checkpoint")
+    if data["schema"]==4:
+        reservoir=s.get("uniform_spectators")
+        if not isinstance(reservoir,list) or not reservoir:
+            raise ValueError("uniform spectator inventory absent from v4 checkpoint")
+        if s.pop("uniform_spectator_sha256",None)!=_spectator_digest(reservoir):
+            raise ValueError("uniform spectator inventory checksum mismatch")
+        try:
+            s["uniform_spectators"]=tuple(SpectatorIsotope(**sp) for sp in reservoir)
+        except TypeError as exc:
+            raise ValueError("invalid uniform spectator inventory") from exc
+    elif "uniform_spectators" in s or "uniform_spectator_sha256" in s:
+        raise ValueError("unexpected spectator inventory in legacy checkpoint")
     # The old v1 checkpoint was gas-only and did not encode the EOS.
     # v2 explicitly binds the thermodynamic model; do not silently default.
     if data["schema"]==1:
         if "eos" in s["profile"]:
             raise ValueError("unexpected EOS in legacy checkpoint")
     elif "eos" not in s["profile"]:
-        raise ValueError("EOS absent from v2/v3 checkpoint")
+        raise ValueError("EOS absent from v2/v3/v4 checkpoint")
     s["profile"]=MassProfile(**s["profile"])
     if s["energy"] is not None:
         s["energy"]=EnergyLedger(**s["energy"])
