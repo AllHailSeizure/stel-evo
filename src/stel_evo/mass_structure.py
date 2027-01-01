@@ -11,6 +11,7 @@ from typing import Callable
 
 import numpy as np
 from scipy.integrate import solve_bvp
+from scipy.interpolate import PPoly
 
 from .microphysics import (A_RAD_CGS, C_CGS, G_CGS, K_B_CGS, M_U_CGS,
                            SIGMA_SB_CGS, SIGMA_T_CGS, Composition, positive,
@@ -151,6 +152,37 @@ def _constant_or_callable(comp):
     raise TypeError("composition must be a composition or mass-coordinate callable")
 
 
+def _require_nonnegative_luminosity(h):
+    """Check the scalar dense h=L/(M*eps0*x^3) spline on its full domain.
+
+    For x>0 the signs of h and L coincide. A piecewise cubic can attain
+    its minimum at either endpoint or at a real stationary point inside
+    a segment. Check both one-sided endpoints independently; the reported
+    output grid plays no role. This qualifies the numerical interpolant,
+    not an unresolved physical feature below the innermost BVP node.
+    """
+    c=h.c
+    width=np.diff(h.x)
+    if not (np.all(np.isfinite(c)) and np.all(np.isfinite(width))
+            and np.all(width>0)):
+        raise StructureError("invalid dense luminosity spline")
+    right=np.zeros_like(width)
+    for coefficient in c:
+        right=right*width+coefficient
+    stationary=h.derivative().roots(extrapolate=False,discontinuity=False)
+    # PPoly uses nan to mark an interval of identically zero derivative.
+    # Such constant pieces are already covered by their endpoints.
+    stationary=stationary[~np.isnan(stationary)]
+    if not np.all(np.isfinite(stationary)):
+        raise StructureError("invalid dense luminosity extrema")
+    extrema=h(stationary,extrapolate=False)
+    values=np.concatenate((c[-1],right,extrema))
+    if not np.all(np.isfinite(values)):
+        raise StructureError("invalid dense luminosity extrema")
+    if np.any(values<0):
+        raise StructureError("unsupported negative luminosity in dense fixed mass solution")
+
+
 def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
                          opacity: Callable[[MassState],float],
                          heating: Callable[[MassState],float], *, mesh_points=64,
@@ -255,6 +287,9 @@ def solve_mass_structure(boundary: MassBoundary, scales: Scales, composition,
         bcr=float(np.max(abs(bc(sol.y[:,0],sol.y[:,-1]))))
         if not (math.isfinite(rms) and math.isfinite(bcr) and rms<=tol and bcr<=tol):
             raise StructureError("fixed mass residual gate failed")
+        # SciPy returns all four BVP fields in one PPoly (coefficient,
+        # interval, field). The regularized luminosity h is field 1.
+        _require_nonnegative_luminosity(PPoly(sol.sol.c[:,:,1],sol.sol.x,extrapolate=False))
         x=np.r_[0.,np.linspace(x0,1,points-1)]
         y=sol.sol(x[1:])
         slope=fun(x[1:2],y[:,:1])[:,0]
