@@ -147,6 +147,40 @@ def _seed_from_guess(guess,mesh,R,M0,L0,P0,T0):
     return values
 
 
+def _center_departures(values, e):
+    logq, h, lp, lt = values
+    rho = np.exp(lp - lt)
+    # Use expm1 for an accurate seed departure when q approaches rho/3.
+    u = rho / 3 * np.expm1(logq - (lp - lt - math.log(3)))
+    return np.vstack((u, h - e * rho / 3, lp, lt))
+
+
+def _original_coordinates(values, e, derivatives=None):
+    u, v, lp, lt = values
+    rho = np.exp(lp - lt)
+    q = u + rho / 3
+    h = v + e * rho / 3
+    original = np.vstack((np.log(q), h, lp, lt))
+    if derivatives is None:
+        return original
+    du, dv, dlp, dlt = derivatives
+    drho = rho * (dlp - dlt)
+    return original, np.vstack(((du + drho / 3) / q,
+                                dv + e * drho / 3, dlp, dlt))
+
+
+def _original_interval_rms(spline, nodes, original_rhs, e, order):
+    # Independent Gauss-Legendre quadrature on every interval of the
+    # continuous spline; weights/2 normalize the integral by interval width.
+    z, w = np.polynomial.legendre.leggauss(order)
+    left, right = nodes[:-1], nodes[1:]
+    x = (left[:, None] + (right-left)[:, None] * ((z+1)/2)).ravel()
+    y, dy = _original_coordinates(spline(x), e, spline(x, 1))
+    f = original_rhs(x, y)
+    norm_sq = np.sum(((dy-f)/(1+np.abs(f)))**2, axis=0)
+    return float(np.max(np.sqrt(norm_sq.reshape(-1, order) @ (w/2))))
+
+
 @dataclass(frozen=True)
 class MatchingState:
     radius_cm: float
@@ -185,6 +219,8 @@ class StructureProfile:
     max_rms_residual: float
     boundary_residual: float
     center_fraction: float
+    original_coordinate_rms: tuple[float, float] | None = None
+    original_boundary_residual: float | None = None
 
 
 def solve_structure(
@@ -197,6 +233,7 @@ def solve_structure(
     center_fraction: float = 1e-3, max_nodes: int = 10000,
     initial_guess: StructureGuess | None = None,
     eos_constants_id: str = LEGACY_EOS_CONSTANTS_ID,
+    center_departure_coordinates: bool = False,
 ) -> StructureProfile:
     """Solve a regular-center BVP with a prescribed finite-radius boundary.
 
@@ -210,7 +247,9 @@ def solve_structure(
     solve; all residual and output checks still apply. The optional named
     2022 gas-constant identity is restricted to explicit manufactured
     grey-boundary constant opacity/heating controls; legacy defaults and
-    mass-coordinate/evolution engines remain unchanged.
+    mass-coordinate/evolution engines remain unchanged. Explicit opt-in
+    center-departure coordinates for the manufactured path preserve the
+    equations and additionally qualify original-coordinate residuals.
     """
     if not isinstance(boundary, (FixedTemperatureBoundary, GreyBoundary)):
         raise TypeError("unsupported boundary")
@@ -231,6 +270,10 @@ def solve_structure(
         eos = _Grey2022Gas(composition)
     else:
         eos = IdealGas(composition)
+    if type(center_departure_coordinates) is not bool:
+        raise TypeError("center_departure_coordinates must be a bool")
+    if center_departure_coordinates and eos_constants_id != GREY_CGS_2022_CONSTANTS_ID:
+        raise ValueError("center-departure coordinates require opt-in manufactured EOS")
     R = boundary.radius_cm
     rho0, T0, eps0 = scales.density_cgs, scales.temperature_k, scales.heating_cgs
     P0 = eos.pressure(rho0, T0)
@@ -299,19 +342,53 @@ def solve_structure(
         y_guess = np.vstack((np.log(q_guess), h_guess, p_guess, t_guess))
     else:
         y_guess = _seed_from_guess(initial_guess,mesh,R,M0,L0,P0,T0)
+    original_rms = original_bcr = None
+    solver_fun, solver_bc = fun, bc
+    if center_departure_coordinates:
+        e = heating.epsilon_cgs / eps0
+
+        def departure_fun(x, y):
+            u, v, lp, lt = y
+            rho = np.exp(lp-lt)
+            q, h = u+rho/3, v+e*rho/3
+            p, t = np.exp(lp), np.exp(lt)
+            dlp = -grav*x*q*rho/p
+            dlt_rad = -rad*x*opacity.kappa_cgs*rho*h/t**4
+            dlt = np.maximum(dlt_rad, eos.nabla_ad*dlp)
+            drho = rho*(dlp-dlt)
+            return np.vstack((-3*u/x-drho/3, -3*v/x-e*drho/3, dlp, dlt))
+
+        def departure_bc(ya, yb):
+            # Same zero regular-center constraints and outer relations.
+            h = yb[1] + e*math.exp(yb[2]-yb[3])/3
+            return np.array([ya[0], ya[1], yb[2]-bp,
+                             math.exp(4*yb[3])-grey_factor*h])
+
+        solver_fun, solver_bc = departure_fun, departure_bc
+        y_guess = _center_departures(y_guess, e)
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            result = solve_bvp(fun, bc, mesh, y_guess, tol=tolerance,
+            result = solve_bvp(solver_fun, solver_bc, mesh, y_guess, tol=tolerance,
                                max_nodes=max_nodes, bc_tol=tolerance)
         if not result.success:
             raise StructureError(f"structure BVP failed: {result.message}")
         rms = float(np.max(result.rms_residuals))
-        bcr = float(np.max(np.abs(bc(result.y[:, 0], result.y[:, -1]))))
+        bcr = float(np.max(np.abs(solver_bc(result.y[:, 0], result.y[:, -1]))))
         if not (math.isfinite(rms) and math.isfinite(bcr) and
                 rms <= tolerance and bcr <= tolerance):
             raise StructureError("structure solver did not meet residual tolerances")
         x = np.r_[0., np.linspace(x0, 1., points - 1)]
         values = result.sol(x[1:])
+        if center_departure_coordinates:
+            original_rms = tuple(_original_interval_rms(
+                result.sol, result.x, fun, e, order) for order in (8, 16))
+            endpoints = _original_coordinates(result.y[:, [0, -1]], e)
+            original_bcr = float(np.max(np.abs(bc(endpoints[:, 0], endpoints[:, -1]))))
+            if not all(math.isfinite(r) and r <= tolerance
+                       for r in (*original_rms, original_bcr)):
+                raise StructureError(
+                    f"original-coordinate residual gate failed: RMS {original_rms}, boundary {original_bcr}")
+            values = _original_coordinates(values, e)
         slope = fun(x[1:2], values[:, :1])[:, 0]
         # Extrapolate the smooth pressure and temperature to the true center
         # using their even-in-r leading expansion. m=L=0 exactly at r=0.
@@ -357,7 +434,7 @@ def solve_structure(
                                 epsilon, n_rad, np.array([s.nabla for s in transport]),
                                 np.array([s.convective for s in transport]),
                                 np.array([s.radiative_fraction for s in transport]),
-                                composition, matching, len(result.x), rms, bcr, x0)
+                                composition, matching, len(result.x), rms, bcr, x0, original_rms, original_bcr)
     except (ValueError, OverflowError, FloatingPointError, ZeroDivisionError) as exc:
         raise StructureError(f"invalid structure solve: {exc}") from exc
 

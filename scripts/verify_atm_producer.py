@@ -67,6 +67,9 @@ def _measure(p,evaluate,ref,settings):
     if not (p.max_rms_residual<=settings["tolerance"] and
             p.boundary_residual<=settings["tolerance"]):
         raise ValueError("producer residual gate failed")
+    if (p.original_coordinate_rms is None or p.original_boundary_residual is None
+            or max(*p.original_coordinate_rms,p.original_boundary_residual)>settings["tolerance"]):
+        raise ValueError("original-coordinate gate failed")
     xi=p.radius_cm/ref["R"]*XI
     expected=profile(evaluate,ref,xi)
     noncentral=xi>=.02
@@ -88,6 +91,8 @@ def _measure(p,evaluate,ref,settings):
         raise ValueError("producer fine endpoint independent reference gate failed")
     return {"name":settings["name"],"solver_nodes":p.solver_nodes,
             "max_rms_residual":p.max_rms_residual,"boundary_residual":p.boundary_residual,
+            "original_coordinate_rms":p.original_coordinate_rms,
+            "original_boundary_residual":p.original_boundary_residual,
             "profile_errors":errors,"endpoint_errors":end_errors,"endpoint":endpoint}
 
 
@@ -161,10 +166,13 @@ def qualify(version):
     for s in RUNS:
         perturb=PERTURB if s["name"]=="perturbed" else {}
         guess=StructureGuess(**{key:seed[key]*perturb.get(key,1.) for key in seed_fields})
+        print("START",s["name"],flush=True)
         actual=solve_structure(boundary,scales,comp,opacity,heating,initial_guess=guess,
                     eos_constants_id=CONSTANTS_ID,max_nodes=MAX_NODES,
+                    center_departure_coordinates=True,
                     **{k:v for k,v in s.items() if k!="name"})
         measured.append(_measure(actual,evaluate,ref,s))
+        print("ACCEPTED",json.dumps(measured[-1],allow_nan=False),flush=True)
         if s["name"]=="fine":
             fine=actual
     fine_endpoint=measured[1]["endpoint"]
