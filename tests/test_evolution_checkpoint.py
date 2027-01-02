@@ -60,8 +60,13 @@ def test_rejected_terminal_retries_not_accepted_and_resume_idempotent(tmp_path,m
     destination=tmp_path/"reject"
     kwargs=dict(duration_s=1.,initial_step_s=1.,min_step_s=.25,max_steps=2)
     track=run(model[0],model,destination,**kwargs)
-    assert track.status=="rejected" and track.rejected_steps==3
-    assert len(track.states)==1 and track.diagnostic
+    # The shared endpoint scheduler now rejects at the physical timestep
+    # floor instead of retrying two doomed, even shorter proposals.
+    from stel_evo.evolution import evolve
+    direct=evolve(*model,**{**POLICY,**kwargs})
+    assert track.status==direct.status=="rejected"
+    assert track.rejected_steps==direct.rejected_steps==1
+    assert len(track.states)==1 and track.diagnostic==direct.diagnostic
     before=journal.checkpoint_summary(destination)
     assert before["accepted_steps"]==0 and before["generations"]==2
     resumed=run(None,model,destination,resume=True,**kwargs)
@@ -170,3 +175,45 @@ def test_retry_state_restarts_and_preserves_cumulative_rejections(tmp_path,model
     assert recovered.status==direct.status
     assert [make_checkpoint(x,CONFIG) for x in recovered.states]==[
         make_checkpoint(x,CONFIG) for x in direct.states]
+
+
+
+def test_durable_endpoint_recovery_does_not_commit_stranded_tail(tmp_path,model,monkeypatch):
+    # Real manufactured hot-star control: the last 1 second would be below
+    # the unchanged physical floor. The shared scheduler integrates the
+    # entire admissible interval, then recovery must not advance it again.
+    from stel_evo import evolution
+    target=1e12+1
+    policy=dict(duration_s=target,initial_step_s=1e12,min_step_s=1.,max_steps=4)
+    direct=evolution.evolve(*model,**{**POLICY,**policy})
+    assert direct.status=="end_time" and direct.rejected_steps==1
+    assert [state.age_s for state in direct.states]==[0.,target]
+    assert direct.states[-1].energy.relative_residual<=1e-5
+    assert direct.states[-1].central_hydrogen<model[0].central_hydrogen
+    directory=tmp_path/"endpoint recovery"
+    original_write=journal._write_entry
+    def interrupt_after_accept(path,index,payload):
+        digest=original_write(path,index,payload)
+        if index==1:
+            raise KeyboardInterrupt()
+        return digest
+    with monkeypatch.context() as m:
+        m.setattr(journal,"_write_entry",interrupt_after_accept)
+        with pytest.raises(KeyboardInterrupt):
+            run(model[0],model,directory,**policy)
+    before=journal.checkpoint_summary(directory)
+    assert before["last_age_s"]==target
+    assert before["accepted_steps"]==1 and before["rejected_steps"]==1
+    assert before["status"]=="interrupted"
+    def no_duplicate_step(*args,**kwargs):
+        pytest.fail("resume tried to integrate an already accepted endpoint")
+    monkeypatch.setattr(evolution,"advance",no_duplicate_step)
+    recovered=run(None,model,directory,resume=True,expected_tip=before["tip_sha256"],**policy)
+    assert recovered.status==direct.status
+    assert recovered.rejected_steps==direct.rejected_steps
+    assert [make_checkpoint(x,CONFIG) for x in recovered.states]==[
+        make_checkpoint(x,CONFIG) for x in direct.states]
+    assert recovered.cumulative_energy_residual==direct.cumulative_energy_residual
+    final=journal.checkpoint_summary(directory)
+    assert final["accepted_steps"]==1 and final["generations"]==3
+    assert final["last_age_s"]==target and final["status"]=="end_time"

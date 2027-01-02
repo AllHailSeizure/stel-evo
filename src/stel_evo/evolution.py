@@ -201,6 +201,10 @@ def _global_ledger(old,new,dt,gross,nu):
     return EnergyLedger(gross,nu,emitted,du,dg,pwork,err,abs(err)/max(abs(gross),1e-12))
 
 
+def _quasistatic_minimum(profile, mass_g):
+    return 100*math.sqrt(profile.radius_surface_cm**3/(G_CGS*mass_g))
+
+
 def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
             duration_s,*,screening,tolerance=1e-7,points=1001,
             max_iterations=12,iteration_tolerance=1e-6,be7_capture=None):
@@ -237,8 +241,7 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
     old_rho_interp=_profile_interpolator(old,"density_cgs")
     old_t_interp=_profile_interpolator(old,"temperature_k")
     # Require hydrostatic evolution slow compared to global dynamical time.
-    dyn=math.sqrt(old.radius_surface_cm**3/(G_CGS*boundary.mass_g))
-    if dt<100*dyn:
+    if dt<_quasistatic_minimum(old,boundary.mass_g):
         raise BurningError("not quasi-static on specified timestep")
     trial=old
     trial_x=state.shell_mass_fractions
@@ -409,17 +412,51 @@ def _evolve_progress(history,rejected,step,end,minimum,max_steps,boundary,scales
             return EvolutionTrack(tuple(history),"core_h_depleted",rejected,None)
         if old.age_s>=end:
             return EvolutionTrack(tuple(history),"end_time",rejected,None)
-        proposal=min(step,end-old.age_s)
-        floor=min(minimum,proposal)
+        remaining=end-old.age_s
+        proposal=min(step,remaining)
+        physical_floor=_quasistatic_minimum(old.profile,boundary.mass_g)
+        # Try the original proposal first: a core-depleting step is a
+        # valid terminal event even if its remaining interval is too short.
+        # Only discard a nondepleting stranded candidate after integration.
+        # The user's minimum limits retries, not a final clipped step. A
+        # physically too-short whole interval must still go through advance.
+        floor=max(min(minimum,remaining),physical_floor)
+        endpoint_tried=proposal==remaining
         while True:
             try:
                 new=advance(old,boundary,scales,opacity,proposal,screening=screening,**solver_options)
+                tail=end-new.age_s
+                if tail<0:
+                    raise BurningError("integrated step exceeds requested end interval")
+                rounded_endpoint=tail==0 and proposal!=remaining
+                short_tail=tail>0 and tail<_quasistatic_minimum(new.profile,boundary.mass_g)
+                if new.central_hydrogen>1e-4 and (rounded_endpoint or short_tail):
+                    # Inspect the tail in the same representable age
+                    # coordinates as advance, using the updated structure.
+                    # Never append a nondepleting stranded candidate.
+                    if not endpoint_tried:
+                        rejected+=1
+                        proposal=remaining
+                        endpoint_tried=True
+                        continue
+                    if rounded_endpoint:
+                        raise BurningError("integrated step does not match requested end interval")
+                    raise BurningError("candidate leaves a non-quasi-static endpoint tail")
                 break
             except (BurningError,StructureError) as exc:
                 rejected+=1
-                if proposal/2<floor:
+                if (not endpoint_tried and proposal<remaining
+                    and end-(old.age_s+proposal)<physical_floor):
+                    # The original attempt failed and its planned tail could
+                    # not reach the endpoint from this structure. Preserve
+                    # the one bounded full-interval attempt before shrinking.
+                    proposal=remaining
+                    endpoint_tried=True
+                    continue
+                retry=max(proposal/2,floor)
+                if retry>=proposal or old.age_s+retry<=old.age_s:
                     return EvolutionTrack(tuple(history),"rejected",rejected,str(exc))
-                proposal/=2
+                proposal=retry
         history.append(new)
         step=min(step*1.5,proposal*1.5)
         if on_accept is not None:
