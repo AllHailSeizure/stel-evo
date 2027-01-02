@@ -372,8 +372,15 @@ def evolve(initial,boundary,scales,opacity,*,duration_s,initial_step_s,min_step_
     end=initial.age_s+duration
     if not math.isfinite(end) or end<=initial.age_s:
         raise ValueError("invalid end time")
-    history=[initial]; rejected=0
-    for _ in range(max_steps):
+    return _evolve_progress([initial],0,step,end,minimum,max_steps,boundary,
+                            scales,opacity,screening,solver_options)
+
+
+def _evolve_progress(history,rejected,step,end,minimum,max_steps,boundary,scales,
+                     opacity,screening,solver_options,on_accept=None):
+    # The durable driver and the in-memory driver share the exact same
+    # acceptance, retry, step-growth, and termination logic.
+    for _ in range(len(history)-1,max_steps):
         old=history[-1]
         if old.central_hydrogen<=1e-4:
             return EvolutionTrack(tuple(history),"core_h_depleted",rejected,None)
@@ -417,7 +424,32 @@ def evolve(initial,boundary,scales,opacity,*,duration_s,initial_step_s,min_step_
                 proposal=retry
         history.append(new)
         step=min(step*1.5,proposal*1.5)
+        if on_accept is not None:
+            on_accept(new,rejected,step)
     last=history[-1]
     reason=("core_h_depleted" if last.central_hydrogen<=1e-4 else
             "end_time" if last.age_s>=end else "max_steps")
     return EvolutionTrack(tuple(history),reason,rejected,None)
+
+
+
+def evolve_durable(initial,boundary,scales,opacity,*,checkpoint_dir,configuration_id,
+                   duration_s,initial_step_s,min_step_s,max_steps,screening,
+                   source_files=None,resume=False,expected_tip=None,
+                   tolerance=1e-7,points=1001,max_iterations=12,
+                   iteration_tolerance=1e-6,be7_capture=None):
+    """Run the same adaptive evolution with a durable accepted-step journal.
+
+    Start with an EvolutionState in a new directory, or pass initial=None and
+    resume=True with the identical frozen configuration. See mass-evolution.md
+    for source identity, backup and interruption semantics. External opacity
+    callables require a caller-supplied source file and configuration ID.
+    """
+    from .evolution_checkpoint import run_durable
+    return run_durable(initial,boundary,scales,opacity,checkpoint_dir=checkpoint_dir,
+        configuration_id=configuration_id,duration_s=duration_s,
+        initial_step_s=initial_step_s,min_step_s=min_step_s,max_steps=max_steps,
+        screening=screening,source_files=source_files,resume=resume,
+        expected_tip=expected_tip,solver_options=dict(tolerance=tolerance,
+        points=points,max_iterations=max_iterations,
+        iteration_tolerance=iteration_tolerance,be7_capture=be7_capture))
