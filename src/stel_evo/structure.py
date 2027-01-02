@@ -169,16 +169,105 @@ def _original_coordinates(values, e, derivatives=None):
                                 dv + e * drho / 3, dlp, dlt))
 
 
-def _original_interval_rms(spline, nodes, original_rhs, e, order):
-    # Independent Gauss-Legendre quadrature on every interval of the
-    # continuous spline; weights/2 normalize the integral by interval width.
+def _interval_components(spline, nodes, rhs, order, *, e=None):
+    # Independent quadrature on every interval, normalized by interval width.
     z, w = np.polynomial.legendre.leggauss(order)
     left, right = nodes[:-1], nodes[1:]
     x = (left[:, None] + (right-left)[:, None] * ((z+1)/2)).ravel()
-    y, dy = _original_coordinates(spline(x), e, spline(x, 1))
-    f = original_rhs(x, y)
-    norm_sq = np.sum(((dy-f)/(1+np.abs(f)))**2, axis=0)
-    return float(np.max(np.sqrt(norm_sq.reshape(-1, order) @ (w/2))))
+    y, dy = spline(x), spline(x, 1)
+    if e is not None:
+        y, dy = _original_coordinates(y, e, dy)
+    f = rhs(x, y)
+    residual = ((dy-f)/(1+np.abs(f)))**2
+    components = np.sqrt(residual.reshape(4, -1, order) @ (w/2)).T
+    if not np.all(np.isfinite(components)):
+        raise StructureError("nonfinite independent residual")
+    return components
+
+
+def _original_interval_rms(spline, nodes, original_rhs, e, order):
+    return float(np.max(np.linalg.norm(_interval_components(
+        spline, nodes, original_rhs, order, e=e), axis=1)))
+
+
+_DUAL_MAX_CALLS = 8
+
+
+class _DualMetricError(StructureError):
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = tuple(diagnostics)
+
+
+def _dual_mesh(nodes, metrics, tolerance, max_nodes):
+    marked = np.any(np.array(metrics) > tolerance, axis=0)
+    if not np.any(marked):
+        raise StructureError("dual refinement has no marked interval")
+    midpoint = nodes[:-1][marked] + np.diff(nodes)[marked]/2
+    if np.any(midpoint <= nodes[:-1][marked]) or np.any(midpoint >= nodes[1:][marked]):
+        raise StructureError("dual refinement midpoint cannot advance")
+    if len(nodes)+len(midpoint)>max_nodes:
+        raise StructureError("dual refinement exceeds maximum mesh nodes")
+    return np.sort(np.r_[nodes, midpoint])
+
+
+def _dual_metric_collocation(fun, bc, transformed_fun, transformed_bc,
+                             mesh, seed, e, tolerance, max_nodes):
+    diagnostics = []
+    for call in range(_DUAL_MAX_CALLS):
+        try:
+            result = solve_bvp(transformed_fun, transformed_bc, mesh, seed,
+                               tol=tolerance, max_nodes=max_nodes, bc_tol=tolerance)
+            nodes = result.x
+            native = result.rms_residuals
+            row = {"call":call+1,"status":int(result.status),
+                   "success":bool(result.success),"message":str(result.message),
+                   "iterations":int(result.niter),"nodes":nodes.tolist(),
+                   "native_rms":native.tolist()}
+            diagnostics.append(row)
+            if (len(nodes)>max_nodes or not np.all(np.isfinite(nodes))
+                    or not np.all(np.diff(nodes)>0)
+                    or nodes[0]!=mesh[0] or nodes[-1]!=mesh[-1]
+                    or not np.all(np.isfinite(native))):
+                raise StructureError(f"transformed BVP failed or invalid: {result.message}")
+            native_ok = result.success and np.max(native)<=tolerance
+            endpoints = _original_coordinates(result.y[:, [0,-1]], e)
+            original_bcr = float(np.max(np.abs(bc(endpoints[:,0],endpoints[:,1]))))
+            bcr = float(np.max(np.abs(transformed_bc(result.y[:,0],result.y[:,-1]))))
+            row.update(original_boundary_residual=original_bcr,boundary_residual=bcr)
+            boundary_ok = all(math.isfinite(r) and r<=tolerance for r in (original_bcr,bcr))
+            norms = []
+            original_max = []
+            for name,rhs,ee in (("original", fun, e),("transformed", transformed_fun, None)):
+                for order in (8,16):
+                    components = _interval_components(result.sol,nodes,rhs,order,e=ee)
+                    vector = np.linalg.norm(components,axis=1)
+                    worst = int(np.argmax(vector))
+                    row[f"{name}_{order}"] = {
+                        "component_rms":components.tolist(),"vector_rms":vector.tolist(),
+                        "worst_interval":nodes[worst:worst+2].tolist(),
+                        "worst_components":components[worst].tolist(),
+                        "maximum":float(vector[worst])}
+                    norms.append(vector)
+                    if name=="original":
+                        original_max.append(float(vector[worst]))
+            # Diagnose a finite rejected spline but do not adapt or accept it.
+            if not native_ok:
+                raise StructureError(f"transformed BVP failed or invalid: {result.message}")
+            if not boundary_ok:
+                raise StructureError("dual boundary residual gate failed")
+            if all(float(np.max(v))<=tolerance for v in norms):
+                return result,tuple(original_max),original_bcr,tuple(diagnostics)
+            if call+1==_DUAL_MAX_CALLS:
+                raise StructureError("dual refinement call budget exhausted")
+            mesh = _dual_mesh(nodes,norms,tolerance,max_nodes)
+            row["next_mesh_nodes"] = len(mesh)
+            seed = result.sol(mesh)
+            if not np.all(np.isfinite(seed)):
+                raise StructureError("nonfinite dual refinement seed")
+        except (ValueError, FloatingPointError, OverflowError, StructureError) as exc:
+            raise _DualMetricError(str(exc),diagnostics) from exc
+    raise AssertionError("unreachable dual refinement state")
 
 
 @dataclass(frozen=True)
@@ -221,6 +310,7 @@ class StructureProfile:
     center_fraction: float
     original_coordinate_rms: tuple[float, float] | None = None
     original_boundary_residual: float | None = None
+    dual_metric_diagnostics: tuple | None = None
 
 
 def solve_structure(
@@ -342,7 +432,7 @@ def solve_structure(
         y_guess = np.vstack((np.log(q_guess), h_guess, p_guess, t_guess))
     else:
         y_guess = _seed_from_guess(initial_guess,mesh,R,M0,L0,P0,T0)
-    original_rms = original_bcr = None
+    original_rms = original_bcr = dual_diagnostics = None
     solver_fun, solver_bc = fun, bc
     if center_departure_coordinates:
         e = heating.epsilon_cgs / eps0
@@ -368,8 +458,12 @@ def solve_structure(
         y_guess = _center_departures(y_guess, e)
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            result = solve_bvp(solver_fun, solver_bc, mesh, y_guess, tol=tolerance,
-                               max_nodes=max_nodes, bc_tol=tolerance)
+            if center_departure_coordinates:
+                result,original_rms,original_bcr,dual_diagnostics = _dual_metric_collocation(
+                    fun,bc,solver_fun,solver_bc,mesh,y_guess,e,tolerance,max_nodes)
+            else:
+                result = solve_bvp(solver_fun, solver_bc, mesh, y_guess, tol=tolerance,
+                                   max_nodes=max_nodes, bc_tol=tolerance)
         if not result.success:
             raise StructureError(f"structure BVP failed: {result.message}")
         rms = float(np.max(result.rms_residuals))
@@ -380,14 +474,6 @@ def solve_structure(
         x = np.r_[0., np.linspace(x0, 1., points - 1)]
         values = result.sol(x[1:])
         if center_departure_coordinates:
-            original_rms = tuple(_original_interval_rms(
-                result.sol, result.x, fun, e, order) for order in (8, 16))
-            endpoints = _original_coordinates(result.y[:, [0, -1]], e)
-            original_bcr = float(np.max(np.abs(bc(endpoints[:, 0], endpoints[:, -1]))))
-            if not all(math.isfinite(r) and r <= tolerance
-                       for r in (*original_rms, original_bcr)):
-                raise StructureError(
-                    f"original-coordinate residual gate failed: RMS {original_rms}, boundary {original_bcr}")
             values = _original_coordinates(values, e)
         slope = fun(x[1:2], values[:, :1])[:, 0]
         # Extrapolate the smooth pressure and temperature to the true center
@@ -434,7 +520,7 @@ def solve_structure(
                                 epsilon, n_rad, np.array([s.nabla for s in transport]),
                                 np.array([s.convective for s in transport]),
                                 np.array([s.radiative_fraction for s in transport]),
-                                composition, matching, len(result.x), rms, bcr, x0, original_rms, original_bcr)
+                                composition, matching, len(result.x), rms, bcr, x0, original_rms, original_bcr, dual_diagnostics)
     except (ValueError, OverflowError, FloatingPointError, ZeroDivisionError) as exc:
         raise StructureError(f"invalid structure solve: {exc}") from exc
 

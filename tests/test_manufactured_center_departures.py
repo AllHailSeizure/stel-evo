@@ -89,3 +89,79 @@ def test_initial_guess_contract():
     assert not g.radius_cm.flags.writeable
     with pytest.raises(ValueError,match="regular positive"):
         StructureGuess([0.,1.,2.],[0.,1.,1.],[3.,2.,1.],[4.,3.,2.],[0.,2.,3.])
+def test_dual_mesh_marks_union_and_bisects_deterministically():
+    from stel_evo.structure import _dual_mesh, StructureError
+    n=np.array([.001,.01,.1,1.])
+    # first interval fails only original, last only transformed; middle passes.
+    metrics=[np.array([2.,.4,.2]),np.array([.2,.4,2.])]
+    expected=np.array([.001,.0055,.01,.1,.55,1.])
+    np.testing.assert_allclose(_dual_mesh(n,metrics,1.,6),expected)
+    with pytest.raises(StructureError,match="exceeds"):
+        _dual_mesh(n,metrics,1.,5)
+    with pytest.raises(StructureError,match="no marked"):
+        _dual_mesh(n,[np.zeros(3)],1.,6)
+    lo=1.
+    hi=np.nextafter(lo,2.)
+    with pytest.raises(StructureError,match="cannot advance"):
+        _dual_mesh(np.array([lo,hi]),[np.array([2.])],1.,3)
+
+
+def test_dual_metric_algorithm_reuses_spline_and_vector_norm(monkeypatch):
+    from types import SimpleNamespace
+    import stel_evo.structure as st
+    initial=np.array([.001,.01,.1,1.])
+    seed=np.zeros((4,4))
+    calls=[]
+    def fake_solve(fun,bc,mesh,y,**kw):
+        calls.append((mesh.copy(),y.copy(),kw))
+        return SimpleNamespace(x=mesh,rms_residuals=np.zeros(len(mesh)-1),
+                status=0,success=True,message="test",niter=1,
+                y=np.ones((4,len(mesh))),sol=lambda x,order=0: np.full((4,len(x)),.25))
+    def fake_components(sol,nodes,fun,order,*,e):
+        out=np.zeros((len(nodes)-1,4))
+        if len(calls)==1:
+            # each coordinate individually below tolerance, but vector fails;
+            # failures in two different systems/intervals.
+            out[0 if e is not None else -1,:2]=.8
+        return out
+    monkeypatch.setattr(st,"solve_bvp",fake_solve)
+    monkeypatch.setattr(st,"_interval_components",fake_components)
+    f=lambda x,y:y
+    bc=lambda a,b:np.zeros(4)
+    result,raw,bcr,history=st._dual_metric_collocation(f,bc,f,bc,initial,seed,1.,1.,6)
+    assert len(calls)==2 and len(history)==2
+    np.testing.assert_allclose(calls[1][0], [.001,.0055,.01,.1,.55,1.])
+    np.testing.assert_allclose(calls[1][1],.25)
+    assert calls[0][2]==calls[1][2]=={"tol":1.,"max_nodes":6,"bc_tol":1.}
+    assert history[0]["original_8"]["maximum"]>1
+    assert history[0]["transformed_16"]["maximum"]>1
+    assert raw==(0.,0.) and bcr==0.
+
+
+@pytest.mark.parametrize("mode",["solver","nan","cap","budget"])
+def test_dual_metric_failure_closed(monkeypatch,mode):
+    from types import SimpleNamespace
+    import stel_evo.structure as st
+    n=np.array([.001,.01,.1,1.])
+    calls=[]
+    def fake_solve(fun,bc,mesh,y,**kw):
+        calls.append(len(mesh))
+        return SimpleNamespace(x=mesh,rms_residuals=np.zeros(len(mesh)-1),
+                status=1 if mode=="solver" else 0,success=mode!="solver",
+                message="test",niter=1,y=np.ones((4,len(mesh))),
+                sol=lambda x,order=0: np.full((4,len(x)),.25))
+    def components(sol,nodes,fun,order,*,e):
+        if mode=="nan":
+            raise st.StructureError("nonfinite independent residual")
+        arr=np.zeros((len(nodes)-1,4));arr[0,0]=2.
+        return arr
+    monkeypatch.setattr(st,"solve_bvp",fake_solve)
+    monkeypatch.setattr(st,"_interval_components",components)
+    f=lambda x,y:y
+    bc=lambda a,b:np.zeros(4)
+    with pytest.raises(st.StructureError) as exc:
+        st._dual_metric_collocation(f,bc,f,bc,n,np.zeros((4,4)),1.,1.,4 if mode=="cap" else 100)
+    expected={"solver":"transformed BVP failed","nan":"nonfinite","cap":"exceeds maximum","budget":"budget exhausted"}
+    assert expected[mode] in str(exc.value)
+    assert len(exc.value.diagnostics)==(8 if mode=="budget" else 1)
+    assert len(calls)==(8 if mode=="budget" else 1)

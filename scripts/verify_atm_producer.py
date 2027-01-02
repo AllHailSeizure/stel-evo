@@ -51,6 +51,17 @@ def _source_manifest():
             for key,path in sorted(paths.items())}
 
 
+def _json_finite(obj):
+    # Preserve a rejected trace even if a diagnostic value is nonfinite.
+    if isinstance(obj,float) and not math.isfinite(obj):
+        return repr(obj)
+    if isinstance(obj,dict):
+        return {k:_json_finite(v) for k,v in obj.items()}
+    if isinstance(obj,(list,tuple)):
+        return [_json_finite(v) for v in obj]
+    return obj
+
+
 def _relative(actual,expected):
     return abs(actual/expected-1)
 
@@ -149,7 +160,7 @@ def _request(p,endpoint,match,version,sources):
     return r
 
 
-def qualify(version):
+def qualify(version, diagnostics=None):
     if re.fullmatch("[0-9a-f]{40}",version) is None:
         raise ValueError("producer version must be exact 40-hex source revision")
     evaluate,ref,independent=reference()
@@ -167,10 +178,18 @@ def qualify(version):
         perturb=PERTURB if s["name"]=="perturbed" else {}
         guess=StructureGuess(**{key:seed[key]*perturb.get(key,1.) for key in seed_fields})
         print("START",s["name"],flush=True)
-        actual=solve_structure(boundary,scales,comp,opacity,heating,initial_guess=guess,
-                    eos_constants_id=CONSTANTS_ID,max_nodes=MAX_NODES,
-                    center_departure_coordinates=True,
-                    **{k:v for k,v in s.items() if k!="name"})
+        try:
+            actual=solve_structure(boundary,scales,comp,opacity,heating,initial_guess=guess,
+                        eos_constants_id=CONSTANTS_ID,max_nodes=MAX_NODES,
+                        center_departure_coordinates=True,
+                        **{k:v for k,v in s.items() if k!="name"})
+        except Exception as exc:
+            if diagnostics is not None:
+                diagnostics.append({"stage":s["name"],"failure":str(exc),
+                                    "calls":getattr(exc,"diagnostics",())})
+            raise
+        if diagnostics is not None:
+            diagnostics.append({"stage":s["name"],"calls":actual.dual_metric_diagnostics})
         measured.append(_measure(actual,evaluate,ref,s))
         print("ACCEPTED",json.dumps(measured[-1],allow_nan=False),flush=True)
         if s["name"]=="fine":
@@ -206,10 +225,18 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--producer-version",required=True)
     parser.add_argument("--output-dir",type=Path,required=True)
+    parser.add_argument("--diagnostics-file",type=Path,required=True)
     args=parser.parse_args()
     if args.output_dir.exists():
         parser.error("output directory already exists")
-    request,metrics=qualify(args.producer_version)
+    if args.diagnostics_file.exists():
+        parser.error("diagnostics file already exists")
+    diagnostics=[]
+    try:
+        request,metrics=qualify(args.producer_version,diagnostics)
+    finally:
+        args.diagnostics_file.write_text(json.dumps(_json_finite(diagnostics),indent=2,allow_nan=False)+"\n",
+                                         encoding="utf-8")
     args.output_dir.mkdir(parents=True,exist_ok=False)
     (args.output_dir/"request.json").write_text(json.dumps(request,indent=2,allow_nan=False)+"\n",encoding="utf-8")
     (args.output_dir/"report.json").write_text(json.dumps(metrics,indent=2,allow_nan=False)+"\n",encoding="utf-8")
