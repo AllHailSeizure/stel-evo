@@ -10,10 +10,36 @@ from typing import Callable
 
 import numpy as np
 from scipy.integrate import solve_bvp
+from scipy.interpolate import PchipInterpolator
 
-from .microphysics import (A_RAD_CGS, C_CGS, G_CGS, SIGMA_SB_CGS,
-                           Composition, IdealGas, LocalState, positive, nonnegative)
+from .microphysics import (A_RAD_CGS, C_CGS, G_CGS, SIGMA_SB_CGS, K_B_CGS, M_U_CGS,
+                           Composition, IdealGas, LocalState, ConstantOpacity,
+                           ConstantHeating, positive, nonnegative)
 from .transport import radiative_gradient, efficient_transport
+
+
+LEGACY_EOS_CONSTANTS_ID = "stel-evo-cgs-legacy-v1"
+GREY_CGS_2022_CONSTANTS_ID = "stel-grey-cgs-2022-v1"
+_NIST_2022_M_U_CGS = 1.66053906892e-24
+
+
+def _fixed_radius_constants(constants_id):
+    if constants_id == LEGACY_EOS_CONSTANTS_ID:
+        atomic_mass = M_U_CGS
+    elif constants_id == GREY_CGS_2022_CONSTANTS_ID:
+        atomic_mass = _NIST_2022_M_U_CGS
+    else:
+        raise ValueError("unsupported fixed-radius EOS constants identity")
+    return {"k_B":K_B_CGS,"m_u":atomic_mass,"G":G_CGS,"c":C_CGS,
+            "sigma_SB":SIGMA_SB_CGS}
+
+
+class _Grey2022Gas(IdealGas):
+    # Only the opt-in fixed-radius manufactured solver creates this EOS.
+    # Do not change IdealGas/M_U_CGS or the mass-coordinate/burning engines.
+    @property
+    def gas_constant(self):
+        return K_B_CGS/(self.composition.mu*_NIST_2022_M_U_CGS)
 
 
 class StructureError(RuntimeError):
@@ -69,6 +95,59 @@ class Scales:
 
 
 @dataclass(frozen=True)
+class StructureGuess:
+    """Physical arrays for the *initial iterate*, not an accepted profile.
+
+    Strict ordered radius and mass with regular center; positive P/T,
+    nonnegative nondecreasing L. Coverage of the solver's center cutoff
+    and exact matching radius are checked when the guess is used.
+    """
+    radius_cm: np.ndarray
+    mass_g: np.ndarray
+    pressure_cgs: np.ndarray
+    temperature_k: np.ndarray
+    luminosity_erg_s: np.ndarray
+
+    def __post_init__(self):
+        names=("radius_cm","mass_g","pressure_cgs","temperature_k","luminosity_erg_s")
+        size=np.asarray(self.radius_cm).size
+        for name in names:
+            raw=np.asarray(getattr(self,name))
+            if raw.dtype.kind not in "fiu" or raw.shape!=(size,) or size<3:
+                raise ValueError("initial guess needs matching 1D numeric arrays")
+            values=np.array(raw,dtype=float,copy=True)
+            if not np.all(np.isfinite(values)):
+                raise ValueError("initial guess contains nonfinite state")
+            values.setflags(write=False)
+            object.__setattr__(self,name,values)
+        r,m,P,T,L=(getattr(self,name) for name in names)
+        if (r[0]!=0 or m[0]!=0 or L[0]!=0 or np.any(np.diff(r)<=0)
+                or np.any(np.diff(m)<=0) or np.any(P<=0) or np.any(T<=0)
+                or np.any(np.diff(L)<0)):
+            raise ValueError("initial guess needs a regular positive physical profile")
+
+
+def _seed_from_guess(guess,mesh,R,M0,L0,P0,T0):
+    if not isinstance(guess,StructureGuess):
+        raise TypeError("initial_guess must be a StructureGuess")
+    x=guess.radius_cm[1:]/R
+    if guess.radius_cm[-1]!=R or x[0]>mesh[0]:
+        raise ValueError("initial guess must cover center cutoff and exact matching radius")
+    try:
+        with np.errstate(over="raise",invalid="raise",divide="raise"):
+            q=guess.mass_g[1:]/(M0*x**3)
+            h=guess.luminosity_erg_s[1:]/(L0*x**3)
+            fields=(np.log(q),h,np.log(guess.pressure_cgs[1:]/P0),
+                    np.log(guess.temperature_k[1:]/T0))
+            values=np.array([PchipInterpolator(x,v,extrapolate=False)(mesh) for v in fields])
+    except (ValueError,FloatingPointError) as exc:
+        raise ValueError("invalid dimensionless initial guess") from exc
+    if not np.all(np.isfinite(values)) or np.any(values[1]<0):
+        raise ValueError("nonphysical interpolated initial guess")
+    return values
+
+
+@dataclass(frozen=True)
 class MatchingState:
     radius_cm: float
     mass_g: float
@@ -79,6 +158,11 @@ class MatchingState:
     luminosity_erg_s: float
     composition: Composition
     tau: float | None
+    eos_constants_id: str = LEGACY_EOS_CONSTANTS_ID
+
+    @property
+    def constants_cgs(self):
+        return _fixed_radius_constants(self.eos_constants_id)
 
 
 @dataclass(frozen=True)
@@ -111,6 +195,8 @@ def solve_structure(
     heating: Callable[[LocalState], float],
     *, points: int = 501, mesh_points: int = 64, tolerance: float = 1e-7,
     center_fraction: float = 1e-3, max_nodes: int = 10000,
+    initial_guess: StructureGuess | None = None,
+    eos_constants_id: str = LEGACY_EOS_CONSTANTS_ID,
 ) -> StructureProfile:
     """Solve a regular-center BVP with a prescribed finite-radius boundary.
 
@@ -120,6 +206,11 @@ def solve_structure(
     Composition is homogeneous and fixed. No nuclear burning or age evolution.
     A regular expansion is enforced at a finite central cutoff; refine it
     separately from collocation tolerance. Failing solves raise StructureError.
+    An optional physical StructureGuess only seeds the same collocation
+    solve; all residual and output checks still apply. The optional named
+    2022 gas-constant identity is restricted to explicit manufactured
+    grey-boundary constant opacity/heating controls; legacy defaults and
+    mass-coordinate/evolution engines remain unchanged.
     """
     if not isinstance(boundary, (FixedTemperatureBoundary, GreyBoundary)):
         raise TypeError("unsupported boundary")
@@ -132,7 +223,14 @@ def solve_structure(
     if not 1e-7 <= x0 <= 0.01 or not 1e-10 <= tolerance <= .01:
         raise ValueError("center fraction must be in [1e-7, .01], tolerance in [1e-10, .01]")
 
-    eos = IdealGas(composition)
+    _fixed_radius_constants(eos_constants_id)
+    if eos_constants_id == GREY_CGS_2022_CONSTANTS_ID:
+        if (type(boundary) is not GreyBoundary or type(opacity) is not ConstantOpacity
+                or type(heating) is not ConstantHeating):
+            raise ValueError("2022 constants require manufactured grey constant opacity/heating")
+        eos = _Grey2022Gas(composition)
+    else:
+        eos = IdealGas(composition)
     R = boundary.radius_cm
     rho0, T0, eps0 = scales.density_cgs, scales.temperature_k, scales.heating_cgs
     P0 = eos.pressure(rho0, T0)
@@ -188,16 +286,19 @@ def solve_structure(
 
     mesh = np.unique(np.r_[np.geomspace(x0, .05, mesh_points // 2),
                            np.linspace(.05, 1., mesh_points - mesh_points // 2 + 1)])
-    p_guess, t_guess = bp * mesh**2, bt * mesh**2
-    rho_guess = np.exp(p_guess - t_guess)
-    # Central scaled density and heating supply a regular starting guess.
-    q_guess = rho_guess / 3
-    h_guess = np.array([rho * nonnegative(heating(local(xi, qi, math.exp(lp),
-                                                        math.exp(lt))), "heating")
-                        / (3 * eps0)
-                        for xi, qi, rho, lp, lt in zip(mesh, q_guess, rho_guess,
-                                                       p_guess, t_guess)])
-    y_guess = np.vstack((np.log(q_guess), h_guess, p_guess, t_guess))
+    if initial_guess is None:
+        p_guess, t_guess = bp * mesh**2, bt * mesh**2
+        rho_guess = np.exp(p_guess - t_guess)
+        # Central scaled density and heating supply a regular starting guess.
+        q_guess = rho_guess / 3
+        h_guess = np.array([rho * nonnegative(heating(local(xi, qi, math.exp(lp),
+                                                            math.exp(lt))), "heating")
+                            / (3 * eps0)
+                            for xi, qi, rho, lp, lt in zip(mesh, q_guess, rho_guess,
+                                                           p_guess, t_guess)])
+        y_guess = np.vstack((np.log(q_guess), h_guess, p_guess, t_guess))
+    else:
+        y_guess = _seed_from_guess(initial_guess,mesh,R,M0,L0,P0,T0)
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             result = solve_bvp(fun, bc, mesh, y_guess, tol=tolerance,
@@ -251,7 +352,7 @@ def solve_structure(
                                  float(temp[-1]), float(teff),
                                  float(G_CGS * mass[-1] / R**2),
                                  float(lum[-1]), composition,
-                                 boundary.tau if grey else None)
+                                 boundary.tau if grey else None,eos_constants_id)
         return StructureProfile(radius, mass, pressure, temp, lum, density, kappa,
                                 epsilon, n_rad, np.array([s.nabla for s in transport]),
                                 np.array([s.convective for s in transport]),
