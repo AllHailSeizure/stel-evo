@@ -186,7 +186,7 @@ def test_durable_endpoint_recovery_does_not_commit_stranded_tail(tmp_path,model,
     target=1e12+1
     policy=dict(duration_s=target,initial_step_s=1e12,min_step_s=1.,max_steps=4)
     direct=evolution.evolve(*model,**{**POLICY,**policy})
-    assert direct.status=="end_time" and direct.rejected_steps==0
+    assert direct.status=="end_time" and direct.rejected_steps==1
     assert [state.age_s for state in direct.states]==[0.,target]
     assert direct.states[-1].energy.relative_residual<=1e-5
     assert direct.states[-1].central_hydrogen<model[0].central_hydrogen
@@ -203,7 +203,7 @@ def test_durable_endpoint_recovery_does_not_commit_stranded_tail(tmp_path,model,
             run(model[0],model,directory,**policy)
     before=journal.checkpoint_summary(directory)
     assert before["last_age_s"]==target
-    assert before["accepted_steps"]==1 and before["rejected_steps"]==0
+    assert before["accepted_steps"]==1 and before["rejected_steps"]==1
     assert before["status"]=="interrupted"
     def no_duplicate_step(*args,**kwargs):
         pytest.fail("resume tried to integrate an already accepted endpoint")

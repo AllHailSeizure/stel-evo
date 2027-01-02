@@ -21,10 +21,10 @@ def test_manufactured_endpoint_and_short_interval():
     tracks=[evolution.evolve(initial,boundary,scales,opacity,duration_s=target,
                              initial_step_s=step,min_step_s=1.,max_steps=4,
                              screening="none",**kw) for step in (1e12,target)]
-    for track in tracks:
+    for track,rejected in zip(tracks,(1,0)):
         assert track.status=="end_time",track.diagnostic
         assert [s.age_s for s in track.states]==[0,target]
-        assert track.rejected_steps==0
+        assert track.rejected_steps==rejected
         assert track.states[-1].energy.relative_residual<=1e-5
         assert track.states[-1].central_hydrogen<initial.central_hydrogen
     np.testing.assert_array_equal(tracks[0].states[-1].shell_mass_fractions,
@@ -67,9 +67,9 @@ def run_scheduler(monkeypatch,*,target,step,minimum=1.,limit=float("inf"),
 def test_endpoint_retries_two_steps_from_same_state(monkeypatch):
     track,calls=run_scheduler(monkeypatch,target=250.,step=249.,limit=150.)
     assert track.status=="end_time"
-    assert calls==[(0.,250.),(0.,125.),(125.,125.)]
+    assert calls==[(0.,249.),(0.,250.),(0.,125.),(125.,125.)]
     assert [s.age_s for s in track.states]==[0.,125.,250.]
-    assert track.rejected_steps==1
+    assert track.rejected_steps==2
 
 
 def test_updated_radius_cannot_strand_tail(monkeypatch):
@@ -82,7 +82,7 @@ def test_updated_radius_cannot_strand_tail(monkeypatch):
 def test_minimum_limits_endpoint_retry(monkeypatch):
     track,calls=run_scheduler(monkeypatch,target=250.,step=249.,minimum=140.,limit=150.)
     assert track.status=="end_time"
-    assert calls==[(0.,250.),(0.,140.),(140.,110.)]
+    assert calls==[(0.,249.),(0.,250.),(0.,140.),(140.,110.)]
     assert [s.age_s for s in track.states]==[0.,140.,250.]
 
 
@@ -104,7 +104,7 @@ def test_large_age_tail_uses_representable_time(monkeypatch,proposal):
     age=float(2**58)  # ULP 64 seconds; 225 s rounds up to the endpoint.
     track,calls=run_scheduler(monkeypatch,target=256.,step=proposal,age=age)
     assert track.status=="end_time"
-    assert calls==[(age,256.)]
+    assert calls==[(age,proposal),(age,256.)]
     assert track.states[-1].age_s==age+256.
 
 
@@ -132,3 +132,36 @@ def test_core_depletion_does_not_require_reaching_end(monkeypatch):
     assert track.status=="core_h_depleted"
     assert calls==[200.]
     assert track.rejected_steps==0
+
+
+def test_short_tail_must_not_skip_core_depleting_original_proposal(monkeypatch):
+    # A valid 120 s proposal reaches the core event before a 150 s end,
+    # which makes the 30 s remaining physical tail irrelevant. Enlarging
+    # before checking depletion would skip this admissible terminal step.
+    initial=synthetic_state()
+    boundary=SimpleNamespace(mass_g=1/G_CGS)
+    calls=[]
+    def integrate(old,boundary,scales,opacity,dt,**kwargs):
+        calls.append(dt)
+        if dt<100 or dt>120:
+            raise BurningError("manufactured physical step bounds")
+        result=synthetic_state(old.age_s+dt)
+        if dt==120:
+            result.central_hydrogen=1e-5
+        return result
+    monkeypatch.setattr(evolution,"advance",integrate)
+    track=evolution.evolve(initial,boundary,None,None,duration_s=150.,
+                            initial_step_s=120.,min_step_s=1.,max_steps=4,
+                            screening="none")
+    assert track.status=="core_h_depleted"
+    assert calls==[120.]
+    assert [s.age_s for s in track.states]==[0.,120.]
+    assert track.rejected_steps==0
+
+
+def test_short_original_below_physical_floor_can_try_admissible_endpoint(monkeypatch):
+    track,calls=run_scheduler(monkeypatch,target=150.,step=80.)
+    assert track.status=="end_time"
+    assert calls==[(0.,80.),(0.,150.)]
+    assert [s.age_s for s in track.states]==[0.,150.]
+    assert track.rejected_steps==1

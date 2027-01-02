@@ -415,11 +415,9 @@ def _evolve_progress(history,rejected,step,end,minimum,max_steps,boundary,scales
         remaining=end-old.age_s
         proposal=min(step,remaining)
         physical_floor=_quasistatic_minimum(old.profile,boundary.mass_g)
-        # Inspect the tail in the same representable age coordinates as advance.
-        # Consume a sub-dynamical tail in the current experiment rather than
-        # commit a penultimate state that cannot reach the requested end.
-        if proposal<remaining and end-(old.age_s+proposal)<physical_floor:
-            proposal=remaining
+        # Try the original proposal first: a core-depleting step is a
+        # valid terminal event even if its remaining interval is too short.
+        # Only discard a nondepleting stranded candidate after integration.
         # The user's minimum limits retries, not a final clipped step. A
         # physically too-short whole interval must still go through advance.
         floor=max(min(minimum,remaining),physical_floor)
@@ -428,22 +426,33 @@ def _evolve_progress(history,rejected,step,end,minimum,max_steps,boundary,scales
             try:
                 new=advance(old,boundary,scales,opacity,proposal,screening=screening,**solver_options)
                 tail=end-new.age_s
-                if tail<0 or (tail==0 and proposal!=remaining):
-                    raise BurningError("integrated step does not match requested end interval")
-                if (tail>0 and new.central_hydrogen>1e-4
-                    and tail<_quasistatic_minimum(new.profile,boundary.mass_g)):
-                    # The accepted trial may have expanded. Re-evaluate the
-                    # remaining interval from old, never append the stranded
-                    # candidate. Try the endpoint at most once per old state.
+                if tail<0:
+                    raise BurningError("integrated step exceeds requested end interval")
+                rounded_endpoint=tail==0 and proposal!=remaining
+                short_tail=tail>0 and tail<_quasistatic_minimum(new.profile,boundary.mass_g)
+                if new.central_hydrogen>1e-4 and (rounded_endpoint or short_tail):
+                    # Inspect the tail in the same representable age
+                    # coordinates as advance, using the updated structure.
+                    # Never append a nondepleting stranded candidate.
                     if not endpoint_tried:
                         rejected+=1
                         proposal=remaining
                         endpoint_tried=True
                         continue
+                    if rounded_endpoint:
+                        raise BurningError("integrated step does not match requested end interval")
                     raise BurningError("candidate leaves a non-quasi-static endpoint tail")
                 break
             except (BurningError,StructureError) as exc:
                 rejected+=1
+                if (not endpoint_tried and proposal<remaining
+                    and end-(old.age_s+proposal)<physical_floor):
+                    # The original attempt failed and its planned tail could
+                    # not reach the endpoint from this structure. Preserve
+                    # the one bounded full-interval attempt before shrinking.
+                    proposal=remaining
+                    endpoint_tried=True
+                    continue
                 retry=max(proposal/2,floor)
                 if retry>=proposal or old.age_s+retry<=old.age_s:
                     return EvolutionTrack(tuple(history),"rejected",rejected,str(exc))
