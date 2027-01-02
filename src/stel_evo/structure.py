@@ -10,10 +10,36 @@ from typing import Callable
 
 import numpy as np
 from scipy.integrate import solve_bvp
+from scipy.interpolate import PchipInterpolator
 
-from .microphysics import (A_RAD_CGS, C_CGS, G_CGS, SIGMA_SB_CGS,
-                           Composition, IdealGas, LocalState, positive, nonnegative)
+from .microphysics import (A_RAD_CGS, C_CGS, G_CGS, SIGMA_SB_CGS, K_B_CGS, M_U_CGS,
+                           Composition, IdealGas, LocalState, ConstantOpacity,
+                           ConstantHeating, positive, nonnegative)
 from .transport import radiative_gradient, efficient_transport
+
+
+LEGACY_EOS_CONSTANTS_ID = "stel-evo-cgs-legacy-v1"
+GREY_CGS_2022_CONSTANTS_ID = "stel-grey-cgs-2022-v1"
+_NIST_2022_M_U_CGS = 1.66053906892e-24
+
+
+def _fixed_radius_constants(constants_id):
+    if constants_id == LEGACY_EOS_CONSTANTS_ID:
+        atomic_mass = M_U_CGS
+    elif constants_id == GREY_CGS_2022_CONSTANTS_ID:
+        atomic_mass = _NIST_2022_M_U_CGS
+    else:
+        raise ValueError("unsupported fixed-radius EOS constants identity")
+    return {"k_B":K_B_CGS,"m_u":atomic_mass,"G":G_CGS,"c":C_CGS,
+            "sigma_SB":SIGMA_SB_CGS}
+
+
+class _Grey2022Gas(IdealGas):
+    # Only the opt-in fixed-radius manufactured solver creates this EOS.
+    # Do not change IdealGas/M_U_CGS or the mass-coordinate/burning engines.
+    @property
+    def gas_constant(self):
+        return K_B_CGS/(self.composition.mu*_NIST_2022_M_U_CGS)
 
 
 class StructureError(RuntimeError):
@@ -69,6 +95,182 @@ class Scales:
 
 
 @dataclass(frozen=True)
+class StructureGuess:
+    """Physical arrays for the *initial iterate*, not an accepted profile.
+
+    Strict ordered radius and mass with regular center; positive P/T,
+    nonnegative nondecreasing L. Coverage of the solver's center cutoff
+    and exact matching radius are checked when the guess is used.
+    """
+    radius_cm: np.ndarray
+    mass_g: np.ndarray
+    pressure_cgs: np.ndarray
+    temperature_k: np.ndarray
+    luminosity_erg_s: np.ndarray
+
+    def __post_init__(self):
+        names=("radius_cm","mass_g","pressure_cgs","temperature_k","luminosity_erg_s")
+        size=np.asarray(self.radius_cm).size
+        for name in names:
+            raw=np.asarray(getattr(self,name))
+            if raw.dtype.kind not in "fiu" or raw.shape!=(size,) or size<3:
+                raise ValueError("initial guess needs matching 1D numeric arrays")
+            values=np.array(raw,dtype=float,copy=True)
+            if not np.all(np.isfinite(values)):
+                raise ValueError("initial guess contains nonfinite state")
+            values.setflags(write=False)
+            object.__setattr__(self,name,values)
+        r,m,P,T,L=(getattr(self,name) for name in names)
+        if (r[0]!=0 or m[0]!=0 or L[0]!=0 or np.any(np.diff(r)<=0)
+                or np.any(np.diff(m)<=0) or np.any(P<=0) or np.any(T<=0)
+                or np.any(np.diff(L)<0)):
+            raise ValueError("initial guess needs a regular positive physical profile")
+
+
+def _seed_from_guess(guess,mesh,R,M0,L0,P0,T0):
+    if not isinstance(guess,StructureGuess):
+        raise TypeError("initial_guess must be a StructureGuess")
+    x=guess.radius_cm[1:]/R
+    if guess.radius_cm[-1]!=R or x[0]>mesh[0]:
+        raise ValueError("initial guess must cover center cutoff and exact matching radius")
+    try:
+        with np.errstate(over="raise",invalid="raise",divide="raise"):
+            q=guess.mass_g[1:]/(M0*x**3)
+            h=guess.luminosity_erg_s[1:]/(L0*x**3)
+            fields=(np.log(q),h,np.log(guess.pressure_cgs[1:]/P0),
+                    np.log(guess.temperature_k[1:]/T0))
+            values=np.array([PchipInterpolator(x,v,extrapolate=False)(mesh) for v in fields])
+    except (ValueError,FloatingPointError) as exc:
+        raise ValueError("invalid dimensionless initial guess") from exc
+    if not np.all(np.isfinite(values)) or np.any(values[1]<0):
+        raise ValueError("nonphysical interpolated initial guess")
+    return values
+
+
+def _center_departures(values, e):
+    logq, h, lp, lt = values
+    rho = np.exp(lp - lt)
+    # Use expm1 for an accurate seed departure when q approaches rho/3.
+    u = rho / 3 * np.expm1(logq - (lp - lt - math.log(3)))
+    return np.vstack((u, h - e * rho / 3, lp, lt))
+
+
+def _original_coordinates(values, e, derivatives=None):
+    u, v, lp, lt = values
+    rho = np.exp(lp - lt)
+    q = u + rho / 3
+    h = v + e * rho / 3
+    original = np.vstack((np.log(q), h, lp, lt))
+    if derivatives is None:
+        return original
+    du, dv, dlp, dlt = derivatives
+    drho = rho * (dlp - dlt)
+    return original, np.vstack(((du + drho / 3) / q,
+                                dv + e * drho / 3, dlp, dlt))
+
+
+def _interval_components(spline, nodes, rhs, order, *, e=None):
+    # Independent quadrature on every interval, normalized by interval width.
+    z, w = np.polynomial.legendre.leggauss(order)
+    left, right = nodes[:-1], nodes[1:]
+    x = (left[:, None] + (right-left)[:, None] * ((z+1)/2)).ravel()
+    y, dy = spline(x), spline(x, 1)
+    if e is not None:
+        y, dy = _original_coordinates(y, e, dy)
+    f = rhs(x, y)
+    residual = ((dy-f)/(1+np.abs(f)))**2
+    components = np.sqrt(residual.reshape(4, -1, order) @ (w/2)).T
+    if not np.all(np.isfinite(components)):
+        raise StructureError("nonfinite independent residual")
+    return components
+
+
+def _original_interval_rms(spline, nodes, original_rhs, e, order):
+    return float(np.max(np.linalg.norm(_interval_components(
+        spline, nodes, original_rhs, order, e=e), axis=1)))
+
+
+_DUAL_MAX_CALLS = 8
+
+
+class _DualMetricError(StructureError):
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = tuple(diagnostics)
+
+
+def _dual_mesh(nodes, metrics, tolerance, max_nodes):
+    marked = np.any(np.array(metrics) > tolerance, axis=0)
+    if not np.any(marked):
+        raise StructureError("dual refinement has no marked interval")
+    midpoint = nodes[:-1][marked] + np.diff(nodes)[marked]/2
+    if np.any(midpoint <= nodes[:-1][marked]) or np.any(midpoint >= nodes[1:][marked]):
+        raise StructureError("dual refinement midpoint cannot advance")
+    if len(nodes)+len(midpoint)>max_nodes:
+        raise StructureError("dual refinement exceeds maximum mesh nodes")
+    return np.sort(np.r_[nodes, midpoint])
+
+
+def _dual_metric_collocation(fun, bc, transformed_fun, transformed_bc,
+                             mesh, seed, e, tolerance, max_nodes):
+    diagnostics = []
+    for call in range(_DUAL_MAX_CALLS):
+        try:
+            result = solve_bvp(transformed_fun, transformed_bc, mesh, seed,
+                               tol=tolerance, max_nodes=max_nodes, bc_tol=tolerance)
+            nodes = result.x
+            native = result.rms_residuals
+            row = {"call":call+1,"status":int(result.status),
+                   "success":bool(result.success),"message":str(result.message),
+                   "iterations":int(result.niter),"nodes":nodes.tolist(),
+                   "native_rms":native.tolist()}
+            diagnostics.append(row)
+            if (len(nodes)>max_nodes or not np.all(np.isfinite(nodes))
+                    or not np.all(np.diff(nodes)>0)
+                    or nodes[0]!=mesh[0] or nodes[-1]!=mesh[-1]
+                    or not np.all(np.isfinite(native))):
+                raise StructureError(f"transformed BVP failed or invalid: {result.message}")
+            native_ok = result.success and np.max(native)<=tolerance
+            endpoints = _original_coordinates(result.y[:, [0,-1]], e)
+            original_bcr = float(np.max(np.abs(bc(endpoints[:,0],endpoints[:,1]))))
+            bcr = float(np.max(np.abs(transformed_bc(result.y[:,0],result.y[:,-1]))))
+            row.update(original_boundary_residual=original_bcr,boundary_residual=bcr)
+            boundary_ok = all(math.isfinite(r) and r<=tolerance for r in (original_bcr,bcr))
+            norms = []
+            original_max = []
+            for name,rhs,ee in (("original", fun, e),("transformed", transformed_fun, None)):
+                for order in (8,16):
+                    components = _interval_components(result.sol,nodes,rhs,order,e=ee)
+                    vector = np.linalg.norm(components,axis=1)
+                    worst = int(np.argmax(vector))
+                    row[f"{name}_{order}"] = {
+                        "component_rms":components.tolist(),"vector_rms":vector.tolist(),
+                        "worst_interval":nodes[worst:worst+2].tolist(),
+                        "worst_components":components[worst].tolist(),
+                        "maximum":float(vector[worst])}
+                    norms.append(vector)
+                    if name=="original":
+                        original_max.append(float(vector[worst]))
+            # Diagnose a finite rejected spline but do not adapt or accept it.
+            if not native_ok:
+                raise StructureError(f"transformed BVP failed or invalid: {result.message}")
+            if not boundary_ok:
+                raise StructureError("dual boundary residual gate failed")
+            if all(float(np.max(v))<=tolerance for v in norms):
+                return result,tuple(original_max),original_bcr,tuple(diagnostics)
+            if call+1==_DUAL_MAX_CALLS:
+                raise StructureError("dual refinement call budget exhausted")
+            mesh = _dual_mesh(nodes,norms,tolerance,max_nodes)
+            row["next_mesh_nodes"] = len(mesh)
+            seed = result.sol(mesh)
+            if not np.all(np.isfinite(seed)):
+                raise StructureError("nonfinite dual refinement seed")
+        except (ValueError, FloatingPointError, OverflowError, StructureError) as exc:
+            raise _DualMetricError(str(exc),diagnostics) from exc
+    raise AssertionError("unreachable dual refinement state")
+
+
+@dataclass(frozen=True)
 class MatchingState:
     radius_cm: float
     mass_g: float
@@ -79,6 +281,11 @@ class MatchingState:
     luminosity_erg_s: float
     composition: Composition
     tau: float | None
+    eos_constants_id: str = LEGACY_EOS_CONSTANTS_ID
+
+    @property
+    def constants_cgs(self):
+        return _fixed_radius_constants(self.eos_constants_id)
 
 
 @dataclass(frozen=True)
@@ -101,6 +308,9 @@ class StructureProfile:
     max_rms_residual: float
     boundary_residual: float
     center_fraction: float
+    original_coordinate_rms: tuple[float, float] | None = None
+    original_boundary_residual: float | None = None
+    dual_metric_diagnostics: tuple | None = None
 
 
 def solve_structure(
@@ -111,6 +321,9 @@ def solve_structure(
     heating: Callable[[LocalState], float],
     *, points: int = 501, mesh_points: int = 64, tolerance: float = 1e-7,
     center_fraction: float = 1e-3, max_nodes: int = 10000,
+    initial_guess: StructureGuess | None = None,
+    eos_constants_id: str = LEGACY_EOS_CONSTANTS_ID,
+    center_departure_coordinates: bool = False,
 ) -> StructureProfile:
     """Solve a regular-center BVP with a prescribed finite-radius boundary.
 
@@ -120,6 +333,13 @@ def solve_structure(
     Composition is homogeneous and fixed. No nuclear burning or age evolution.
     A regular expansion is enforced at a finite central cutoff; refine it
     separately from collocation tolerance. Failing solves raise StructureError.
+    An optional physical StructureGuess only seeds the same collocation
+    solve; all residual and output checks still apply. The optional named
+    2022 gas-constant identity is restricted to explicit manufactured
+    grey-boundary constant opacity/heating controls; legacy defaults and
+    mass-coordinate/evolution engines remain unchanged. Explicit opt-in
+    center-departure coordinates for the manufactured path preserve the
+    equations and additionally qualify original-coordinate residuals.
     """
     if not isinstance(boundary, (FixedTemperatureBoundary, GreyBoundary)):
         raise TypeError("unsupported boundary")
@@ -132,7 +352,18 @@ def solve_structure(
     if not 1e-7 <= x0 <= 0.01 or not 1e-10 <= tolerance <= .01:
         raise ValueError("center fraction must be in [1e-7, .01], tolerance in [1e-10, .01]")
 
-    eos = IdealGas(composition)
+    _fixed_radius_constants(eos_constants_id)
+    if eos_constants_id == GREY_CGS_2022_CONSTANTS_ID:
+        if (type(boundary) is not GreyBoundary or type(opacity) is not ConstantOpacity
+                or type(heating) is not ConstantHeating):
+            raise ValueError("2022 constants require manufactured grey constant opacity/heating")
+        eos = _Grey2022Gas(composition)
+    else:
+        eos = IdealGas(composition)
+    if type(center_departure_coordinates) is not bool:
+        raise TypeError("center_departure_coordinates must be a bool")
+    if center_departure_coordinates and eos_constants_id != GREY_CGS_2022_CONSTANTS_ID:
+        raise ValueError("center-departure coordinates require opt-in manufactured EOS")
     R = boundary.radius_cm
     rho0, T0, eps0 = scales.density_cgs, scales.temperature_k, scales.heating_cgs
     P0 = eos.pressure(rho0, T0)
@@ -188,29 +419,62 @@ def solve_structure(
 
     mesh = np.unique(np.r_[np.geomspace(x0, .05, mesh_points // 2),
                            np.linspace(.05, 1., mesh_points - mesh_points // 2 + 1)])
-    p_guess, t_guess = bp * mesh**2, bt * mesh**2
-    rho_guess = np.exp(p_guess - t_guess)
-    # Central scaled density and heating supply a regular starting guess.
-    q_guess = rho_guess / 3
-    h_guess = np.array([rho * nonnegative(heating(local(xi, qi, math.exp(lp),
-                                                        math.exp(lt))), "heating")
-                        / (3 * eps0)
-                        for xi, qi, rho, lp, lt in zip(mesh, q_guess, rho_guess,
-                                                       p_guess, t_guess)])
-    y_guess = np.vstack((np.log(q_guess), h_guess, p_guess, t_guess))
+    if initial_guess is None:
+        p_guess, t_guess = bp * mesh**2, bt * mesh**2
+        rho_guess = np.exp(p_guess - t_guess)
+        # Central scaled density and heating supply a regular starting guess.
+        q_guess = rho_guess / 3
+        h_guess = np.array([rho * nonnegative(heating(local(xi, qi, math.exp(lp),
+                                                            math.exp(lt))), "heating")
+                            / (3 * eps0)
+                            for xi, qi, rho, lp, lt in zip(mesh, q_guess, rho_guess,
+                                                           p_guess, t_guess)])
+        y_guess = np.vstack((np.log(q_guess), h_guess, p_guess, t_guess))
+    else:
+        y_guess = _seed_from_guess(initial_guess,mesh,R,M0,L0,P0,T0)
+    original_rms = original_bcr = dual_diagnostics = None
+    solver_fun, solver_bc = fun, bc
+    if center_departure_coordinates:
+        e = heating.epsilon_cgs / eps0
+
+        def departure_fun(x, y):
+            u, v, lp, lt = y
+            rho = np.exp(lp-lt)
+            q, h = u+rho/3, v+e*rho/3
+            p, t = np.exp(lp), np.exp(lt)
+            dlp = -grav*x*q*rho/p
+            dlt_rad = -rad*x*opacity.kappa_cgs*rho*h/t**4
+            dlt = np.maximum(dlt_rad, eos.nabla_ad*dlp)
+            drho = rho*(dlp-dlt)
+            return np.vstack((-3*u/x-drho/3, -3*v/x-e*drho/3, dlp, dlt))
+
+        def departure_bc(ya, yb):
+            # Same zero regular-center constraints and outer relations.
+            h = yb[1] + e*math.exp(yb[2]-yb[3])/3
+            return np.array([ya[0], ya[1], yb[2]-bp,
+                             math.exp(4*yb[3])-grey_factor*h])
+
+        solver_fun, solver_bc = departure_fun, departure_bc
+        y_guess = _center_departures(y_guess, e)
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            result = solve_bvp(fun, bc, mesh, y_guess, tol=tolerance,
-                               max_nodes=max_nodes, bc_tol=tolerance)
+            if center_departure_coordinates:
+                result,original_rms,original_bcr,dual_diagnostics = _dual_metric_collocation(
+                    fun,bc,solver_fun,solver_bc,mesh,y_guess,e,tolerance,max_nodes)
+            else:
+                result = solve_bvp(solver_fun, solver_bc, mesh, y_guess, tol=tolerance,
+                                   max_nodes=max_nodes, bc_tol=tolerance)
         if not result.success:
             raise StructureError(f"structure BVP failed: {result.message}")
         rms = float(np.max(result.rms_residuals))
-        bcr = float(np.max(np.abs(bc(result.y[:, 0], result.y[:, -1]))))
+        bcr = float(np.max(np.abs(solver_bc(result.y[:, 0], result.y[:, -1]))))
         if not (math.isfinite(rms) and math.isfinite(bcr) and
                 rms <= tolerance and bcr <= tolerance):
             raise StructureError("structure solver did not meet residual tolerances")
         x = np.r_[0., np.linspace(x0, 1., points - 1)]
         values = result.sol(x[1:])
+        if center_departure_coordinates:
+            values = _original_coordinates(values, e)
         slope = fun(x[1:2], values[:, :1])[:, 0]
         # Extrapolate the smooth pressure and temperature to the true center
         # using their even-in-r leading expansion. m=L=0 exactly at r=0.
@@ -251,12 +515,12 @@ def solve_structure(
                                  float(temp[-1]), float(teff),
                                  float(G_CGS * mass[-1] / R**2),
                                  float(lum[-1]), composition,
-                                 boundary.tau if grey else None)
+                                 boundary.tau if grey else None,eos_constants_id)
         return StructureProfile(radius, mass, pressure, temp, lum, density, kappa,
                                 epsilon, n_rad, np.array([s.nabla for s in transport]),
                                 np.array([s.convective for s in transport]),
                                 np.array([s.radiative_fraction for s in transport]),
-                                composition, matching, len(result.x), rms, bcr, x0)
+                                composition, matching, len(result.x), rms, bcr, x0, original_rms, original_bcr, dual_diagnostics)
     except (ValueError, OverflowError, FloatingPointError, ZeroDivisionError) as exc:
         raise StructureError(f"invalid structure solve: {exc}") from exc
 
