@@ -11,7 +11,7 @@ import re
 
 import numpy as np
 from scipy.integrate import simpson
-from scipy.interpolate import PchipInterpolator
+from scipy.interpolate import PchipInterpolator, PPoly
 
 from .hydrogen import Abundances, SpectatorIsotope, A, SPECIES, BurningError, burn, evaluate, mix_shells, _DATA, _capture_source
 from .mass_structure import MassBoundary, MassProfile, MassState, solve_mass_structure
@@ -104,6 +104,32 @@ def _profile_interpolator(profile,name):
 
 def _sample(profile,m,name):
     return _profile_interpolator(profile,name)((np.asarray(m)/profile.mass_total_g)**(1/3))
+
+
+def _convective_shells(profile,m):
+    """Reject an abundance mesh that would connect across a resolved barrier.
+
+    The existing Schwarzschild criterion uses two PCHIP interpolants in
+    cubic-root mass. Check their difference at knots and interior extrema,
+    not just at shell centers. This qualifies the represented profile,
+    not stable layers unresolved by the structure solver itself.
+    """
+    rad=_profile_interpolator(profile,"nabla_rad")
+    ad=_profile_interpolator(profile,"nabla_ad")
+    delta=PPoly(rad.c-ad.c,rad.x,extrapolate=False)
+    centers=(np.asarray(m)/profile.mass_total_g)**(1/3)
+    conv=delta(centers)>0
+    if np.any(conv[:-1] & conv[1:]):
+        extrema=delta.derivative().roots(extrapolate=False)
+        probes=np.concatenate((delta.x,extrema[np.isfinite(extrema)]))
+        stable=probes[delta(probes)<=0]
+        # A stable probe strictly between two convective centers cannot
+        # be represented by the contiguous-center mixing prescription.
+        right=np.searchsorted(centers,stable,side="right")
+        right=right[(right>0) & (right<len(centers))]
+        if np.any(conv[right-1] & conv[right]):
+            raise BurningError("composition mesh under-resolves a radiative barrier; refine mass shells")
+    return conv
 
 
 def _check_domain(p):
@@ -220,7 +246,7 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
         # Time-centered composition integration; old accepted state unchanged.
         t=.5*(old_temperature+_sample(trial,m,"temperature_k"))
         d=.5*(old_density+_sample(trial,m,"density_cgs"))
-        conv=_sample(trial,m,"nabla_rad")>_sample(trial,m,"nabla_ad")
+        conv=_convective_shells(trial,m)
         source_x=mix_shells(edges,state.shell_mass_fractions,conv,uniform_spectators=state.uniform_spectators)
         steps=[burn(float(di),float(ti),Abundances(tuple(x),state.uniform_spectators),dt,screening=screening,be7_capture=be7_capture)
                for di,ti,x in zip(d,t,source_x)]
@@ -253,7 +279,7 @@ def advance(state: EvolutionState,boundary: MassBoundary,scales: Scales,opacity,
                   np.max(abs(_sample(updated,m,"density_cgs")/_sample(trial,m,"density_cgs")-1)),
                   abs(updated.radius_surface_cm/trial.radius_surface_cm-1),
                   np.max(abs(new_x-trial_x)))
-        newconv=_sample(updated,m,"nabla_rad")>_sample(updated,m,"nabla_ad")
+        newconv=_convective_shells(updated,m)
         if delta<=iteration_tolerance and np.array_equal(conv,newconv):
             gross=float(dm @ np.array([s.gross_erg_g for s in steps]))
             nu=float(dm @ np.array([s.reaction_neutrino_erg_g for s in steps]))
