@@ -104,8 +104,11 @@ stellar track or recommended physical timestep.
   final status/diagnostic record. Accepted-state history reconstructs the
   entire track and cumulative energy rather than starting again at age zero.
   A rejected attempt is never accepted or substituted for the last real
-  state. A process interruption before the next accepted step may repeat
-  that uncommitted step's retries; the committed retry count is unchanged.
+  state. The common endpoint scheduler can also discard a physically
+  integrated trial that would strand a sub-quasi-static remainder; that
+  trial is not journaled. A process interruption before the next accepted
+  step may repeat that uncommitted step's retries; the committed retry
+  count is unchanged.
 - The manifest binds exact installed package source/data bytes, Python,
   NumPy and SciPy versions, boundary and scale values, screening, built-in
   opacity kind/parameters, solver controls, original duration and step
